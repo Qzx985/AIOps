@@ -5,7 +5,9 @@
 
 ## A. 环境红线
 
-1. RTX 3090 / 24 GB / cc 8.6。**禁用 FP8**（权重与 KV cache 都不用），统一 `--dtype bfloat16`。
+1. RTX 3090 / 24 GB / **cc 8.6（Ampere，无 FP8 Tensor Core）**，统一 `--dtype bfloat16`（Ampere 原生支持，数值范围比 fp16 安全）。
+   - `--kv-cache-dtype fp8`：**硬件不支持**，禁用。
+   - `--quantization fp8`（权重）：Ampere 上只能走 Marlin 反量化路径，**省显存不省算力，且会改变 prefill 计算路径、移动本实验要测的转折点**，本项目禁用。
 2. WSL2 与 Windows **共享显存**，桌面已占约 2.4 GB。显存相关参数（`gpu_memory_utilization`、`max_num_seqs`、token 预算）一律实测反推，不许抄默认值。
 3. 环境固定：WSL2 + Python 3.12 + vLLM + **Qwen3-8B**。换模型或引擎版本即新的实验组，不许与旧 run 混比。
 4. batch 上限由 KV 容量反推（8B 级每 token KV ≈ 128 KiB，可用约 2.2 万 token），不许拍魔数。
