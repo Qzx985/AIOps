@@ -1,0 +1,35 @@
+# 运行产物：不入库
+artifacts/
+*.db
+*.db-journal
+*.sqlite
+*.sqlite3
+*.nsys-rep
+*.sqlite-nsys
+*.ncu-rep
+logs/
+
+# results 只保留 summary / known_gaps / manifest.sha256
+results/*/*
+!results/*/summary.json
+!results/*/known_gaps.json
+!results/*/manifest.sha256
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# 环境与机密
+.env
+*.local.yaml
+
+# 编辑器
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
