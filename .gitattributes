@@ -1,0 +1,15 @@
+# 跨 Windows / WSL 统一换行符：仓库内一律 LF
+* text=auto eol=lf
+
+# 二进制：不参与文本转换与 diff
+*.docx binary
+*.pdf   binary
+*.png   binary
+*.jpg   binary
+*.db    binary
+*.sqlite binary
+*.nsys-rep binary
+
+# 脚本必须可执行且 LF
+*.sh   text eol=lf
+Makefile text eol=lf
