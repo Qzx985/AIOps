@@ -1,0 +1,231 @@
+# PLAN.md — 题目一实施计划与进度
+
+> 这份文件管**计划与进度**；`AGENT.md` 管**规则**。两者冲突时规则优先。
+> 用法：新开一个会话做开发，让它先读这两个文件，再看 §9 进度日志最后一行，就知道该接哪里。
+
+**当前状态**：`S0 未开始` ｜ 最近更新 2026-12-07 ｜ 阶段 S0 / 门禁 G0 未通过
+
+---
+
+## 1. 目标与范围
+
+搭一个可流式输出的 GPU 推理服务，用可重放的负载压它，查明"首字慢"的时间花在哪一段，并用可撤销的处置动作验证效果。
+
+**做**（对应任务书编程任务 1–4 + GPU 必做实验 (1)(2)(3)）：
+1. 负载生成器：长短两类输入、可调到达率/长度分布/并发上限，一条命令重放。
+2. 五段计时：请求 ID 关联服务实例/模型版本/配置版本，按时间窗分长短统计。
+3. 诊断：阈值规则 → 负载条件化归因 → 告警按事件合并 → 受影响请求 + 排序原因 + 证据。
+4. 处置：一条指令 → 提案 → 人工审核 → 执行 → 观察窗 → 撤销。
+5. 批处理调度器两版（FCFS / token 预算 + max_wait），找延迟–吞吐转折点。
+6. 混叠对照：突发流量 vs 并发上限降低，P95 对齐，插无关配置变更。
+
+**不做**：扩展实验（题目允许但 11 天不允许）；替换 vLLM 内部 scheduler；自写 paged attention；多卡。
+
+---
+
+## 2. 已锁定决策（不可随手改，改了要新 run 组）
+
+| # | 决策 | 取值 | 理由 |
+|---|---|---|---|
+| D1 | 硬件 | RTX 3090 24 GB / cc 8.6 / 单卡 | 实测 |
+| D2 | 环境 | WSL2 + Python 3.12 venv + vLLM | 用户选定 |
+| D3 | 模型 | **Qwen3-8B**，全程固定 | 24 GB 上 KV 余量与 prefill 速度的甜点；9B 显存余量少一半致 batch 被锁死，4B prefill 太快致曲线分离点右移 |
+| D4 | dtype | bf16 | Ampere 原生支持；fp16 长序列易溢出 |
+| D5 | 量化 | 不用 | 显存非瓶颈，且会移动要测的转折点 |
+| D6 | 架构 | **barrier 组批**：服务层组批器决定 batch 成员，整批同时提交，引擎 `--max-num-seqs` = batch 上限 | 批次边界必须由我们掌握，否则"填充/等待"无法归因 |
+| D7 | 已知代价 | 尾效应（批内最长请求拖住整批） | 报告要如实写，不藏 |
+| D8 | 并发上限语义 | `max_num_seqs` = 每批条数上限 | 组批器与引擎共用同一上限，避免两套阈值打架 |
+| D9 | 工期 | 11 天，单人 | 用户预期 1–2 周 |
+
+---
+
+## 3. 待实测填空（S0 必须产出，填回来后再写 `conf/`）
+
+| 参数 | 来源 | 值 |
+|---|---|---|
+| WSL 内可用显存总量 | `nvidia-smi` | `TODO` |
+| `gpu_memory_utilization` | 实测，从 0.85 起 | `TODO` |
+| KV 池可容纳 token 数 | vLLM 启动日志 `GPU KV cache size` | `TODO` |
+| `max_model_len` | 由最长输入+输出反推 | `TODO`（预计 2048） |
+| `max_num_seqs`（=batch 上限） | 由 KV 容量反推 | `TODO`（预计 18–22） |
+| token 预算上限 | 同上 | `TODO` |
+| 短请求 SLO（P95 TTFT） | S0 实测基线后定 | `TODO` → 写入 `conf/slo.yaml` |
+| tokenize 单条耗时 | 单独打点 | `TODO` |
+| 三档到达率（low/mid/high） | S0 预实验标定，要求 high 档已出现排队 | `TODO` |
+
+> 规则要求：这些数字一旦写入 `conf/` 并 commit，就只能新增版本，不许原地改。
+
+---
+
+## 4. 阶段与门禁
+
+| 阶段 | 天 | 产出物 | 门禁 |
+|---|---|---|---|
+| S0 环境与计时 | D1 | 可流式服务、五段计时、CUDA event 对齐记录、§3 全部数字 | **G0** 各段耗时与 GPU 事件偏差 < 5 ms；tokenize 耗时单列 |
+| S1 正常闭环 | D2 | `schema.sql`、观测写入、open-loop 负载器、`make accept` | **G1** 同 seed 重放序列 hash 一致；`client_lag` P99 < 5 ms；一条命令起停 |
+| S2 组批两版 | D3 | FCFS 与 token 预算组批器、barrier 提交、batch ledger | **G2** 我们记的批次边界与引擎侧执行一致（用 request_id 对齐验证） |
+| S3 主实验 | D4 | 12 组 run、转折点曲线、吞吐/显存 | **G3** 至少一条件两策略 P95 TTFT 差 > 20% 且 CI 不重叠；拒绝/超时/排队分项有数 |
+| S4 故障与规则 | D5 | 三类故障注入、阈值规则、事件合并表 | **G4** 每类可重放；告警能指到 request_id；MTTD 与误报可出数 |
+| S5 归因与混叠 | D6–D7 | 协变量归因、P95 匹配实验、无关变更混淆测试、误诊案例 | **G5** 首选根因正确率可报；**必须有一个真实误诊或记录不足案例** |
+| S6 处置撤销 | D8 | 指令→提案→审核→执行→观察窗→撤销、action ledger | **G6** 同批请求前后 P95 对比可复现；撤销后指标可回 |
+| S7 冻结留出 | D9 | `git tag freeze`、holdout 评测结果 | **G7** holdout 分数在冻结之后产生 |
+| S8 报告与仓库 | D10–D11 | README、逐事件表、调查记录、图表、分工 | **G8** 别人按 README 一条命令能跑 |
+
+**超期砍单顺序**：① run 窗口 90 s → 60 s；② 混叠迭代 3 → 2 次；③ 智能体改为「规则拟动作 + LLM 写理由」。
+**绝不砍**：holdout 组、误诊案例、逐事件结果表。
+
+---
+
+## 5. 任务清单
+
+### S0 环境与计时
+- [ ] WSL 内 `nvidia-smi`，记录可用显存
+- [ ] `uv venv --python 3.12` + 装 vLLM
+- [ ] `torch.cuda.is_available()` 通过
+- [ ] 单条 prompt 生成通过，记录峰值显存与 KV cache size
+- [ ] FastAPI + SSE 流式接口跑通
+- [ ] 五段计时打点（`perf_counter_ns`）
+- [ ] CUDA event / NVTX 打点，与五段计时对齐验证（偏差 < 5 ms）
+- [ ] tokenize 耗时单独打点
+- [ ] 预实验标定三档到达率
+- [ ] 回填 §3，写 `conf/service/default.yaml` 与 `conf/slo.yaml` 并 commit
+
+### S1 正常闭环
+- [ ] `src/p1/observe/schema.sql`（7 张表）
+- [ ] SQLite writer + `runs` 落库
+- [ ] open-loop 负载器（泊松到达、长短两类、固定 seed、预 tokenize）
+- [ ] `make run` + manifest 校验（`git diff --quiet conf/`）
+- [ ] `make replay` 序列 hash 校验
+- [ ] `make accept` 验收脚本
+- [ ] `client_lag` 分布检查
+
+### S2 组批两版
+- [ ] 准入队列（`max_wait` 定时器、token 预算）
+- [ ] FCFS 组批器
+- [ ] token 预算组批器（装箱 + 防长请求饿死）
+- [ ] barrier 提交到 vLLM
+- [ ] batch ledger 落库
+- [ ] 批次边界对齐验证脚本
+
+### S3 主实验
+- [ ] 12 份 manifest（§6 命名）
+- [ ] 跑完 12 组
+- [ ] 到达率–P95 TTFT 曲线（长短分开）
+- [ ] 吞吐 / 每秒输出 token / 峰值显存图
+- [ ] 转折点定位 + 批次记录与 GPU 时间线对齐
+- [ ] 批内 token 离散度与等待时间表
+
+### S4 故障与规则
+- [ ] `scripts/inject_fault.py` 三类故障
+- [ ] 正常 + 三类 × 3 seed 跑完
+- [ ] 阈值规则诊断（`src/p1/diag/rules.py`）
+- [ ] 告警按事件合并表
+- [ ] MTTD / 正常窗口误报统计
+
+### S5 归因与混叠
+- [ ] 协变量归因（到达率、队列长、生效配置值）
+- [ ] 首选根因排序 + `evidence_json` 指到 request_id/batch_id
+- [ ] 混叠组 1（突发流量，并发不变）
+- [ ] 混叠组 2（正常序列，并发下降）
+- [ ] 调到两组 P95 差 ≤ 预注册差值
+- [ ] 插一次无关 config 变更，检查是否误判
+- [ ] 误诊 / 记录不足案例整理
+
+### S6 处置撤销
+- [ ] 指令解析 + 提案生成（含影响面、预期收益、回滚方案）
+- [ ] 人工 approve 闸门
+- [ ] 三类动作：恢复旧配置 / 长请求单独排队 / 调容量
+- [ ] 观察窗统计（处置前后同批请求对比）
+- [ ] undo 执行与验证
+- [ ] action ledger
+
+### S7 冻结与留出
+- [ ] `git tag freeze`
+- [ ] holdout seed（901）每类 1 组 + 正常 1 组
+- [ ] `make eval` 读 ground truth 打分
+
+### S8 报告与仓库
+- [ ] README（环境、启动、注入、回放、评测、清理命令）
+- [ ] 逐事件结果表
+- [ ] 完整调查记录（原始输入 / 查询 / 证据 / 操作 / 最终状态）
+- [ ] 图表终稿
+- [ ] 开发数据 vs 最终测试数据的划分说明
+- [ ] 各程序可读字段说明（注入 / 诊断 / 评测）
+- [ ] 依赖与数据许可
+
+---
+
+## 6. 实验矩阵与 run_id 命名
+
+**命名规则**：`<组>-<变量>-s<seed>`，例：`m-short-fcfs-r1-s101`
+
+| 组 | run_id 模板 | 数量 | 说明 |
+|---|---|---|---|
+| 主实验 | `m-{short\|mixed}-{fcfs\|budget}-r{1\|2\|3}-s101` | 12 | 2 负载 × 2 策略 × 3 到达率 |
+| 正常流量 | `n-s{101,102,103}` + `n-s901`(holdout) | 4 | |
+| 流量增加 | `f-arrival-s{101,102,103}` + `f-arrival-s901` | 4 | |
+| 输入变长 | `f-len-s{101,102,103}` + `f-len-s901` | 4 | |
+| 并发上限降低 | `f-conc-s{101,102,103}` + `f-conc-s901` | 4 | |
+| 混叠对照 | `c-burst-*` / `c-conc-*` | 2+ | 迭代调强度至 P95 匹配 |
+| 处置验证 | `a-{arrival\|len\|conc}-before/after` | 6 | 每类各一对 |
+
+合计约 35 个 run，每 run 60–90 s，**机时 < 1 小时**。瓶颈是代码，不是算力。
+
+---
+
+## 7. 数据模型与指标
+
+**表**：`runs` / `requests` / `batches` / `config_changes` / `incidents` / `diagnoses` / `actions`
+（`incidents` 只含外部可观测信息，不含根因；根因在 `eval/ground_truth/<run_id>.json`）
+
+```python
+client_lag  = arrived_at       - planned_at
+queue_wait  = processing_start - enqueued_at
+prefill     = first_token_at   - processing_start
+decode_span = finish_at        - first_token_at
+ttft        = first_token_at   - arrived_at
+decode_rate = (output_tokens - 1) / decode_span
+```
+
+统计口径：长短分列；P95 附 n；成功率分母 = 提交数，`rejected/timeout/still_queued` 分列。
+
+---
+
+## 8. 目录与命令
+
+```
+D:\AIOps\
+├── AGENT.md  PLAN.md  Makefile  pyproject.toml
+├── conf/{slo.yaml, service/default.yaml, runs/<run_id>.yaml}
+├── src/p1/{service, observe, loadgen, diag, agent, metrics}
+├── eval/           # ground_truth, 打分, holdout
+├── scripts/        # inject_fault, replay, report_figs
+├── artifacts/      # 忽略
+├── results/<run_id>/
+└── docs/           # ADR、报告
+```
+
+`make env / serve / run / replay / accept / inject / diag / eval / report / clean`
+
+---
+
+## 9. 进度日志（追加，不改历史）
+
+| 日期 | 阶段 | 做到哪 | 门禁 | tag | 下一步 |
+|---|---|---|---|---|---|
+| 12-07 | 准备 | 任务书解读、决策锁定、`AGENT.md` 与本文档建立 | — | — | S0：WSL 装环境，回填 §3 |
+
+> 每次收工追加一行。跨会话接手时，只看本表最后一行 + §5 未勾选的项。
+
+---
+
+## 10. 风险与对策
+
+| 风险 | 影响 | 对策 |
+|---|---|---|
+| WSL2 首次跑通 vLLM | 可能吃掉 1 天 | 严格按 `nvidia-smi` → `torch.cuda` → `import vllm` → 单条生成 → 流式 → 打点的顺序，任一环不过就停下诊断 |
+| CPU tokenizer 成瓶颈 | 高到达率档结论被污染 | 负载器预 tokenize + `--skip-tokenizer-init`，tokenize 耗时单列 |
+| 负载器与服务抢 CPU/显存带宽 | `client_lag` 抖动 | 绑核；nsys 采样窗口与统计窗口分离 |
+| KV 池不够撑目标 batch | 吞吐被锁死、曲线提前打顶 | S0 实测反推 `max_num_seqs` 与 token 预算，不拍魔数 |
+| 尾效应掩盖策略差异 | 转折点看不清 | 记录批内 token 离散度；必要时用同长度批做补充对照 |
+| 两周内写报告时间不足 | 交付质量下降 | 每个门禁顺手写当节文字，不留到最后 |
