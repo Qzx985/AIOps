@@ -33,3 +33,6 @@ venv/
 .idea/
 .DS_Store
 Thumbs.db
+
+# 本地代理数据（记忆、缓存），不入库
+.workbuddy/
