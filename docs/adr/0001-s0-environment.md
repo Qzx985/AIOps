@@ -1,0 +1,78 @@
+# ADR 0001 — S0 环境落地：镜像、venv 位置、attention 后端
+
+- 日期：2026-12-08
+- 状态：已生效（S0 清单 1–3）
+- 相关：`AGENT.md` A.1/A.2/A.3、`PLAN.md` §3、`scripts/s0_bootstrap.sh`
+
+## 背景
+
+S0 前三步要在 WSL2 里拿到可用 GPU + Python 3.12 + vLLM。本机实测有几个与"标准教程"不符的现实约束，必须先做决策再动手，否则后面所有耗时口径都可能被污染。
+
+## 实测约束
+
+| 项 | 实测值 | 影响 |
+|---|---|---|
+| `github.com` | 不可达（15 s 超时，0 字节） | `uv` 官方安装脚本、`python-build-standalone` 官方下载全废 |
+| `archive.ubuntu.com` | 403 | apt 装 Python 3.12 的路断掉 |
+| `pypi.org` | ~1.4 MB/s | 2 GB 依赖要 25 min+ |
+| `mirrors.aliyun.com/pypi` | ~6.5 MB/s | 采用 |
+| `mirror.nju.edu.cn` (github-release 镜像) | 200，0.12 s | 采用 |
+| WSL 根盘 | ext4，954 GB 可用 | 采用 |
+| `/mnt/d` | drvfs | 不采用 |
+| 桌面/WSLg 已占显存 | ~2.6 GB（总 24 GB） | `gpu_memory_utilization` 上限被压 |
+
+## 决策
+
+### D-1 全部依赖走国内镜像
+
+`uv` 从阿里云 PyPI 取 wheel 手工落地（`~/.local/bin/uv`），Python 3.12 走 `UV_PYTHON_INSTALL_MIRROR` 指向 NJU 的 python-build-standalone 镜像，pip 依赖走 `UV_DEFAULT_INDEX`。
+
+后果：**离线可复现性依赖镜像存活**。已在 `facts.json` 记下镜像地址；`make env` 必须把这些地址写进脚本，不许硬编码 pypi.org。
+
+### D-2 venv 放 ext4（`$HOME/.venvs/p1`），不放仓库内的 `/mnt/d/AIOps/.venv`
+
+理由按重要性排序：
+
+1. `/mnt/d` 是 drvfs，`chmod` 与软链语义不完整，venv 里的 `bin/python` 链接与可执行位不可靠。
+2. drvfs 小文件 IO 慢。`tokenizers` 加载词表和 Python 冷启动 import 都走这条路，会直接抬高三项后续要单列的量：tokenize 单条耗时、服务启动、`client_lag` 的本底噪声。
+3. AGENT.md 红线之一是把 CPU tokenize 瓶颈误当成 GPU 排队；在 drvfs 上这个误判概率显著变高。
+
+代价：venv 不在仓库里，换机器要重跑 `scripts/s0_bootstrap.sh`。已通过 `VENV_DIR` 环境变量留了覆盖口，`make env` 会固定使用该路径。
+
+### D-3 FlashInfer 内核缺失不补
+
+启动时会有告警：`FlashInfer kernels are disabled: flashinfer-cubin is not installed and nvcc/ninja missing`。
+
+查 vLLM 0.34 的 `vllm/platforms/cuda.py::_get_backend_priorities`：sm_86（非 MLA、非 sm100）的优先级是
+
+```
+FLASH_ATTN > FLASHINFER > TRITON_ATTN > FLEX_ATTENTION
+```
+
+且 `vllm.vllm_flash_attn.flash_attn_varlen_func` 随 vllm wheel 自带、可正常导入。所以 **sm_86 上不会落到 FlashInfer**，该告警对本次实验无影响。
+
+补充理由：若强行 `vllm download-kernels` 拉 cubin，反而会让 attention 后端在"编译版 FlashInfer"和"自带 FlashAttention"之间漂移，而 attention 实现直接改变 prefill 段耗时——这正是本实验要测的量。**保持默认、记录实际后端**比补齐内核更安全。
+
+风险：换到 sm90+ 的机器时该结论失效，必须重新确认后端。
+
+### D-4 `gpu_memory_utilization` 起点定 0.85，且不许用默认 0.9
+
+`0.9 × 24576 = 22118 MiB`，而桌面已占 ~2.6 GB，实际空闲约 21700 MiB。vLLM 0.34 在 `vllm/v1/worker/utils.py::request_memory` 里按
+
+```
+requested_memory = ceil(init_snapshot.total_memory * gpu_memory_utilization)
+```
+
+计算，基数取的是**总显存**（24 GiB），然后再和 `free_memory` 比对。所以默认 0.9 会在启动时因 `free < requested` 直接抛 ValueError，而不是等到 OOM。
+
+0.85 × 24576 = 20890 MiB，留 ~3.6 GB 给桌面，是安全起点。
+
+另注：`torch.cuda.mem_get_info()` 在 WSL/WDDM 下报的空闲（23074 MiB）比 `nvidia-smi`（21714 MiB）高约 1.3 GB，**显存判断一律以 `nvidia-smi` 为准**，不拿 torch 的口径做依据。
+
+## 落地证据
+
+- 脚本：`scripts/s0_bootstrap.sh`（幂等，逐步硬门禁）
+- 原始输出：`artifacts/logs/s0_20261208-103801/facts.json`（gitignore，不随仓库走，关键值已回填 `PLAN.md` §3）
+- 版本锁定：Python 3.12.16 / uv 0.13.10 / vLLM 0.34.0 / torch 2.14.0+cu130 / CUDA runtime 13.0 / driver 621.24
+
+> 版本一旦变了就是新的实验组（AGENT.md A.3），不许与旧 run 混比。
