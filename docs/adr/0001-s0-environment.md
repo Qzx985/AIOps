@@ -69,6 +69,21 @@ requested_memory = ceil(init_snapshot.total_memory * gpu_memory_utilization)
 
 另注：`torch.cuda.mem_get_info()` 在 WSL/WDDM 下报的空闲（23074 MiB）比 `nvidia-smi`（21714 MiB）高约 1.3 GB，**显存判断一律以 `nvidia-smi` 为准**，不拿 torch 的口径做依据。
 
+### D-5 模型权重下载必须关掉 Xet 传输
+
+首次 `hf download Qwen/Qwen3-8B` 跑到 30 min、12 GB 时报：
+
+```
+RuntimeError: Task error: File reconstruction error: CAS Client Error:
+error sending request for url (https://us.aws.cdn.hf.co/xorbs/default/...)
+```
+
+HF 现在默认走 Xet 内容寻址存储，其 CAS 落在 `us.aws.cdn.hf.co`，本机连不通。而普通 LFS 的 `resolve` 端点实测 8.5 MB/s 正常。
+
+处理：`HF_HUB_DISABLE_XET=1 hf download ...` 续传，已完成的 4 个分片被跳过，剩 4 GB 用 5m42s 补齐（约 12 MB/s）。
+
+后果：**所有拉模型的地方都要带 `HF_HUB_DISABLE_XET=1`**，包括以后 `make env`。不然后台表现为"跑到一半莫名失败"，而不是"连不上"。
+
 ## 落地证据
 
 - 脚本：`scripts/s0_bootstrap.sh`（幂等，逐步硬门禁）

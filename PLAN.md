@@ -3,7 +3,7 @@
 > 这份文件管**计划与进度**；`AGENT.md` 管**规则**。两者冲突时规则优先。
 > 用法：新开一个会话做开发，让它先读这两个文件，再看 §9 进度日志最后一行，就知道该接哪里。
 
-**当前状态**：`S0 进行中（清单 3/10）` ｜ 最近更新 2026-12-08 ｜ 阶段 S0 / 门禁 G0 未通过
+**当前状态**：`S0 进行中（清单 3/10 完成，第 4 步进行中）` ｜ 最近更新 2026-12-08 ｜ 阶段 S0 / 门禁 G0 未通过
 
 ---
 
@@ -44,6 +44,8 @@
 | 参数 | 来源 | 值 |
 |---|---|---|
 | WSL 内可用显存总量 | `nvidia-smi` | `24576 MiB 总 / 21714 MiB 空闲`（桌面占 ~2.6 GB，2026-12-08 实测） |
+| 模型权重 revision | `hf download --revision` | `b968826d9c46dd6066d109eabc6255188de91218`（Qwen/Qwen3-8B，本地 `~/models/Qwen3-8B`） |
+| 权重实际体积 | 文件对账 | `16,381,516,776 B = 15.26 GiB`（5 分片，逐片 size 与 HF 元数据一致） |
 | `gpu_memory_utilization` | 实测，从 0.85 起 | `TODO` |
 | KV 池可容纳 token 数 | vLLM 启动日志 `GPU KV cache size` | `TODO` |
 | `max_model_len` | 由最长输入+输出反推 | `TODO`（预计 2048） |
@@ -53,6 +55,9 @@
 | tokenize 单条耗时 | 单独打点 | `TODO` |
 | 三档到达率（low/mid/high） | S0 预实验标定，要求 high 档已出现排队 | `TODO` |
 
+> KV/token 实测口径（2026-12-08，读模型 `config.json` 算得，非估算）：`2 × 36 层 × 8 kv_heads × 128 head_dim × 2 B = 147456 B = 144.0 KiB/token`（bf16）。
+> 比 `AGENT.md` A.4 的粗估"≈128 KiB"高 12.5% —— 反推 `max_num_seqs` 与 token 预算时必须按 144 KiB 算，不能沿用 128 的结论。
+>
 > 规则要求：这些数字一旦写入 `conf/` 并 commit，就只能新增版本，不许原地改。
 
 ---
@@ -79,10 +84,10 @@
 ## 5. 任务清单
 
 ### S0 环境与计时
-- [ ] WSL 内 `nvidia-smi`，记录可用显存
-- [ ] `uv venv --python 3.12` + 装 vLLM
-- [ ] `torch.cuda.is_available()` 通过
-- [ ] 单条 prompt 生成通过，记录峰值显存与 KV cache size
+- [x] WSL 内 `nvidia-smi`，记录可用显存
+- [x] `uv venv --python 3.12` + 装 vLLM
+- [x] `torch.cuda.is_available()` 通过
+- [ ] 单条 prompt 生成通过，记录峰值显存与 KV cache size（模型权重已落地并校验通过，生成待跑）
 - [ ] FastAPI + SSE 流式接口跑通
 - [ ] 五段计时打点（`perf_counter_ns`）
 - [ ] CUDA event / NVTX 打点，与五段计时对齐验证（偏差 < 5 ms）
@@ -215,6 +220,7 @@ D:\AIOps\
 |---|---|---|---|---|---|
 | 12-07 | 准备 | 任务书解读、决策锁定、`AGENT.md` 与本文档建立 | — | — | S0：WSL 装环境，回填 §3 |
 | 12-08 | S0 | 清单 1–3 落地：cc8.6/24 GB 确认；Python 3.12.16 venv（ext4）+ vLLM 0.34.0 + torch 2.14.0+cu130；`torch.cuda` 与 bf16 自检通过；vLLM 平台自检 `NvmlCudaPlatform`、cap 8.6。环境决策见 `docs/adr/0001` | G0 未过（待五段计时 + CUDA event 对齐） | — | S0 第 4 步：单条 prompt 生成，记 KV cache size / 峰值显存 |
+| 12-08 | S0 | Qwen3-8B 权重落地 `~/models/Qwen3-8B`（rev `b968826`，15.26 GiB，5 分片逐片 size 对账 + safetensors 头解析 + index 映射 + tokenizer 实转全 PASS）。Xet 通道失败一次，`HF_HUB_DISABLE_XET=1` 续传成功（见 ADR 0001 D-5） | G0 未过 | — | S0 第 4 步上半：vLLM 加载模型跑单条生成 |
 
 > 每次收工追加一行。跨会话接手时，只看本表最后一行 + §5 未勾选的项。
 
