@@ -3,7 +3,7 @@
 > 这份文件管**计划与进度**；`AGENT.md` 管**规则**。两者冲突时规则优先。
 > 用法：新开一个会话做开发，让它先读这两个文件，再看 §9 进度日志最后一行，就知道该接哪里。
 
-**当前状态**：`S0 进行中（清单 3/10 完成，第 4 步进行中）` ｜ 最近更新 2026-12-08 ｜ 阶段 S0 / 门禁 G0 未通过
+**当前状态**：`S0 完成（10/10）` ｜ 最近更新 2026-12-08 ｜ 阶段 S0 / **门禁 G0 已通过**（tag `g0`）
 
 ---
 
@@ -52,9 +52,9 @@
 | `max_num_seqs`（=batch 上限） | 由 KV 容量反推 | **15**（条数上限）。实际每批条数还要过 token 闸：`batch = min(15, KV_tokens/批内平均token, 16384/批内平均token)` → 200 tok 时 15 条、1000 tok 时 15 条、2048 tok 时 8 条 |
 | token 预算上限 | 同上 | **16,384**（`max_num_batched_tokens`）。取这个值不是为了更大吞吐，是为了让约束来自 KV 与条数上限而不是调度预算：4096 时 15×1000 只能进 4 条（配置假象），16384 时能进 15 条（物理约束） |
 | 峰值显存（加载 + 单条生成） | `nvidia-smi` | 加载后 **23,121 MiB**，生成后 **23,414 MiB**（总 24,576）；`torch.cuda` 计数不可用见注 |
-| 短请求 SLO（P95 TTFT） | S0 实测基线后定 | `TODO` → 写入 `conf/slo.yaml` |
-| tokenize 单条耗时 | 单独打点 | `TODO` |
-| 三档到达率（low/mid/high） | S0 预实验标定，要求 high 档已出现排队 | `TODO` |
+| 短请求 SLO（P95 TTFT） | S0 实测基线后定 | **250 ms**（mid 档 3.5 rps 实测 201.9 × 1.2 取整；已写入 `conf/slo.yaml` v1，预注册） |
+| tokenize 单条耗时 | 单独打点 | **0.198 / 0.618 / 0.225 ms**（11 / 201 / 16 token，约 1 µs/token）；服务内自己 tokenize 再把 ids 交引擎，CPU 时间不入 prefill |
+| 三档到达率（low/mid/high） | S0 预实验标定，要求 high 档已出现排队 | **0.5 / 3.5 / 4.0 rps**（200 tok 输入 + 64 tok 输出）。容量拐点在 **3.5~3.75 rps** 之间：3.5 时引擎排队 0.01 ms，3.75 首次出现排队（77.7 ms，但 TTFT 仍 201 ms），4.0 过载（425.8 ms，TTFT 563 ms） |
 
 > KV/token 实测口径（2026-12-08，读模型 `config.json` 算得，非估算）：`2 × 36 层 × 8 kv_heads × 128 head_dim × 2 B = 147456 B = 144.0 KiB/token`（bf16）。
 > 比 `AGENT.md` A.4 的粗估"≈128 KiB"高 12.5% —— 反推 `max_num_seqs` 与 token 预算时必须按 144 KiB 算，不能沿用 128 的结论。
@@ -79,7 +79,7 @@
 
 | 阶段 | 天 | 产出物 | 门禁 |
 |---|---|---|---|
-| S0 环境与计时 | D1 | 可流式服务、五段计时、CUDA event 对齐记录、§3 全部数字 | **G0** 各段耗时与 GPU 事件偏差 < 5 ms；tokenize 耗时单列 |
+| S0 环境与计时 | D1 | 可流式服务、五段计时、CUDA event 对齐记录、§3 全部数字 | **G0 ✅ 2026-12-08**：各段与 GPU 事件偏差最大 3.54 ms < 5 ms；tokenize 单列 0.198–0.618 ms |
 | S1 正常闭环 | D2 | `schema.sql`、观测写入、open-loop 负载器、`make accept` | **G1** 同 seed 重放序列 hash 一致；`client_lag` P99 < 5 ms；一条命令起停 |
 | S2 组批两版 | D3 | FCFS 与 token 预算组批器、barrier 提交、batch ledger | **G2** 我们记的批次边界与引擎侧执行一致（用 request_id 对齐验证） |
 | S3 主实验 | D4 | 12 组 run、转折点曲线、吞吐/显存 | **G3** 至少一条件两策略 P95 TTFT 差 > 20% 且 CI 不重叠；拒绝/超时/排队分项有数 |
@@ -105,8 +105,8 @@
 - [x] 五段计时打点（`perf_counter_ns`）（`src/p1/metrics/timing.py` 为唯一定义处，服务端落 JSONL）
 - [x] CUDA event / NVTX 打点，与五段计时对齐验证（偏差 < 5 ms）（nsys 2026.1.3 + Profiler API 卡窗口：`prefill_only` −3.42 ms、`decode64` −3.54 ms，均 < 5 ms）
 - [x] tokenize 耗时单独打点（服务内自己 tokenize 再把 ids 交引擎，CPU 时间完整归我方；实测 11/201/16 token → 0.198 / 0.618 / 0.225 ms，独立成列不入 prefill）
-- [ ] 预实验标定三档到达率
-- [ ] 回填 §3，写 `conf/service/default.yaml` 与 `conf/slo.yaml` 并 commit
+- [x] 预实验标定三档到达率（0.5 / 3.5 / 4.0 rps；拐点 3.5~3.75，4.0 过载 TTFT 563 ms）
+- [x] 回填 §3，写 `conf/service/default.yaml` 与 `conf/slo.yaml` 并 commit（slo v1 预注册，含 SLO / 告警阈值 / 对照容差）
 
 ### S1 正常闭环
 - [ ] `src/p1/observe/schema.sql`（7 张表）
@@ -238,6 +238,8 @@ D:\AIOps\
 | 12-08 | S0 | 清单 5–6、8 完成：`/healthz` `/info` `/generate`(SSE) 跑通，三条用例 PASS；五段打点落 JSONL，第二路取 vLLM `RequestStateStats`；双路对齐 prefill Δ≈1.6 ms、ttft Δ≈0.8 ms、逐点差 <1 ms；tokenize 单列 0.198–0.618 ms。**关掉缓存开关后 KV 池 26,624→32,256**，`max_num_seqs` 改 15。踩坑：engine `arrival_time` 是 wall clock，与其他 monotonic 时间戳混算得 -1.79e12 ms（ADR 0001 D-8） | G0 未过（差分项：GPU 事件侧） | — | S0 第 7 步：GPU 事件对齐（nsys 或退化为 cuda.Event 上界 + known_gaps） |
 | 12-08 | S0 | token 预算扫描（2048/4096/8192/16384）：2048 下 15×200 被拆成 1+10+4，4096 起同 step 可进 14（落单的 1 是客户端逐条提交）。定 `max_num_batched_tokens=16384`：让约束回到 KV 20,992 与 seqs 15，而非调度预算假象。长输入 1114 tok 各档均 OK（prefill 255 ms）。**KV 池同预算两次差 16%（27,136 vs 32,256）→ S3 前必须用 `--kv-cache-memory` 钉死**。服务在新配置下复验 PASS | G0 未过 | — | S0 第 7 步：GPU 事件对齐 |
 | 12-08 | S0 | 清单 7 完成：装 nsys 2026.1.3（NVIDIA wsl 仓库，Ubuntu 源只有认不了 CUDA 13 的 2023.4）；Profiler API 卡窗口 + `--cuda-graph-trace=node`；GPU span 62.65 / 1580.44 ms，与我方差 **−3.42 / −3.54 ms**，与引擎差 −1.32 / −1.16 ms，两次独立运行一致 → **G0 的 <5 ms 口径达成**（ADR D-12） | **G0 差两项**：三档到达率标定、`conf/slo.yaml` | — | S0 第 9 步：最小 open-loop 发送器 + 三档到达率标定 |
+| 12-08 | S0 | 清单 9 完成：最小 open-loop 负载器（泊松、固定 seed 101、prompt 池预 tokenize、不等前一条返回）；七档 20 s 窗口跑出容量拐点 **3.5~3.75 rps**：3.5 引擎排队 0.01 ms、3.75 首现 77.7 ms、4.0 过载 425.8 ms（TTFT 563 ms）。定档 low=0.5 / mid=3.5 / high=4.0，SLO 建议 250 ms | G0 差 slo.yaml | — | S0 第 10 步：slo.yaml + 收尾 |
+| 12-08 | S0 | 清单 10 完成：`conf/slo.yaml` v1 预注册（SLO 250 ms、告警三条、混叠对照容差 10%），§3 全部填满无 TODO，S0 10/10。**G0 通过**：段耗时 vs GPU 事件最大 3.54 ms < 5 ms、tokenize 单列 0.198–0.618 ms | **G0 通过** | `g0` | S1：schema + 观测落库 + 正式负载器 + make accept |
 
 > 每次收工追加一行。跨会话接手时，只看本表最后一行 + §5 未勾选的项。
 

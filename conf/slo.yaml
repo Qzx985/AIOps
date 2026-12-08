@@ -1,0 +1,82 @@
+# conf/slo.yaml — 预注册的 SLO 与告警阈值（AGENT.md B.10）
+#
+# 规则：本文件必须在**跑任何实验数据之前** commit。之后只允许新增版本
+# （slo_v2.yaml），不许原地修改历史。这一条是为了防止"跑完数据再调阈值"。
+#
+# 版本 v1 的数值来自 S0 三档到达率标定（exploratory，不构成实验数据）。
+
+version: 1
+created_at: "2026-12-08"
+preregistered: true
+
+provenance:
+  calibration: artifacts/logs/s0_calibration2/calibration.json
+  service_config: conf/service/default.yaml
+  model_revision: b968826d9c46dd6066d109eabc6255188de91218
+  engine: vllm 0.34.0 / torch 2.14.0+cu130
+
+# ---------------------------------------------------------------- 标定工作点
+workload:
+  prompt_class: short
+  prompt_tokens: 200
+  max_output_tokens: 64
+  arrival_levels_rps:
+    low: 0.5
+    mid: 3.5
+    high: 4.0
+  capacity_boundary_rps:
+    clean_max: 3.5        # 引擎排队 p95 = 0.01 ms
+    first_queued: 3.75    # 引擎排队 p95 = 77.7 ms，首次出现排队
+    note: 拐点区间很窄，3.5 到 3.75 之间直接跨过；中间态不存在。
+        3.75 排队 77.7 ms 但 TTFT 仍 201 ms（积压被批一起处理摊薄），
+        所以"是否已排队"必须看 engine.queue_wait，不能只看 TTFT
+
+# ---------------------------------------------------------------- SLO 目标
+slo:
+  # 短请求 P95 TTFT。基线 = mid 档（3.5 rps）实测 201.9 ms，×1.2 向上取整到 10 ms
+  short_p95_ttft_ms: 250
+  # 成功率分母 = 提交数（AGENT.md B.9），rejected/timeout/still_queued 不并入 success
+  availability: 0.995
+
+# 标定当时的实测值，供以后对比；不是目标值
+baseline_at_prereg:
+  rate_rps: 3.5
+  n: 66
+  ttft_p50_ms: 121.8
+  ttft_p95_ms: 201.9
+  ttft_p99_ms: 242.8
+  prefill_p95_ms: 201.4
+  client_lag_p99_ms: 2.277
+  high_level_ttft_p95_ms: 563.2   # 4.0 rps，用于确认 SLO 能区分过载
+
+# ---------------------------------------------------------------- 告警阈值
+# S4 的规则诊断按这些阈值判，不许在看过数据后调。
+alerts:
+  - name: short_ttft_p95_breach
+    metric: short.ttft_ms.p95
+    window_s: 30
+    comparator: ">"
+    threshold: 250
+    note: 与 slo.short_p95_ttft_ms 同源，超标即违反 SLO
+
+  - name: engine_queue_wait_p95_high
+    metric: engine.queue_wait_ms.p95
+    window_s: 30
+    comparator: ">"
+    threshold: 50
+    note: 引擎侧排队（scheduled_ts - queued_ts）。我方准入队列在 S0 直通，queue_wait ≈ 0.05 ms，不具判别力
+
+  - name: error_rate_high
+    metric: requests.error_rate
+    window_s: 30
+    comparator: ">"
+    threshold: 0.01
+    note: 分母 = 提交数；rejected/timeout 单列，不并入 success
+
+# ---------------------------------------------------------------- 对照实验
+# S5 混叠对照：突发流量 vs 并发上限降低，两组 P95 要对齐到这个容差内，
+# 才算"看起来一样"，否则混淆测试不成立。
+ablation:
+  p95_match_tolerance_pct: 10
+  p95_metric: short.ttft_ms.p95
+  note: 预注册差值，跑之前写死；对齐失败要如实报，不许改这个数把结论凑上去

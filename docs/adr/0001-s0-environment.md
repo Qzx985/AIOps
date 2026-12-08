@@ -223,10 +223,47 @@ https://developer.download.nvidia.com/compute/cuda/repos/wsl-ubuntu/x86_64/
 
 **口径说明（写报告时要带上）**：nsys 的 node 级 graph 追踪本身有开销，所以 decode64 的绝对时长（1.58 s）比不做追踪时（约 1.54 s）略长。但三个量在同一 run 内测出，偏差结论不受影响。
 
+### D-13 三档到达率标定：容量拐点 3.5~3.75 rps
+
+七档 20 s 窗口（200 tok 输入 / 64 tok 输出、种子 101、服务只起一次、档间冷却 5 s）：
+
+| 到达率 rps | 提交 | 成功 | TTFT p95 | 引擎排队 p95 | client_lag p99 |
+|---|---|---|---|---|---|
+| 0.5 | 8 | 8 | 120.7 ms | 0.02 ms | 5.30 ms |
+| 1.0 | 19 | 19 | 151.0 ms | 0.02 ms | 2.69 ms |
+| 2.0 | 39 | 39 | 217.2 ms | 0.02 ms | 2.29 ms |
+| 3.0 | 53 | 53 | 185.8 ms | 0.01 ms | 1.60 ms |
+| **3.5** | 66 | 66 | **201.9 ms** | **0.01 ms** | 2.28 ms |
+| **3.75** | 75 | 75 | 200.9 ms | **77.7 ms** | 2.20 ms |
+| **4.0** | 83 | 83 | **563.2 ms** | **425.8 ms** | 2.15 ms |
+
+三个读法：
+
+1. **拐点极陡**：3.5 → 3.75 rps 之间引擎排队从 0.01 ms 跳到 77.7 ms，中间态不存在。所以"mid 档"不能定义为"排 10~50 ms 的档"（那种档没有），只能定义为**排队出现前的最高档**。
+2. **3.75 排队但 TTFT 没坏**：排队 77.7 ms 而 TTFT p95 仍是 200.9 ms，与 3.5 持平。原因是积压的请求被批在一起处理，单请求的 prefill 摊薄了。**只看 TTFT 会漏掉这一刻的排队**——这正是 S4/S5 要靠 `engine.queue_wait` 而非 TTFT 来判"是否已排队"的理由。
+3. **4.0 才真正过载**：TTFT 563 ms（2.8 倍）、排队 425.8 ms。所以 high 档取 4.0，3.75 记为容量边界证据。
+
+定档与 SLO：
+
+```
+low  = 0.5 rps   轻载基线
+mid  = 3.5 rps   排队出现前的最高档（健康上限）
+high = 4.0 rps   过载（TTFT >= 1.5x mid 且排队 > 50 ms）
+SLO  = 250 ms    = mid 的 TTFT p95 (201.9) x 1.2 向上取整到 10 ms
+```
+
+`client_lag`：3.5 / 4.0 rps 下 p99 = 2.12 / 1.98 ms，**在 G1 的 5 ms 之内**。0.5 rps 那一档出现过 5.30 ms 的单点，那是 `asyncio.sleep` 的唤醒抖动（8 个样本里 1 个，p99 就等于 max），不是服务延迟。S1 若在低到达率窗口跑 `client_lag` 检查，应使用 ≥30 s 窗口累积样本，或把调度改成"sleep 到 t-1 ms 再自旋"，否则会被单点抖动误判。
+
+**负载器自身的一个 bug**（已修）：第一版"先抽泊松间隔再判窗口"，导致短窗口里一条都发不出去——预热阶段直接发了 0 条请求。改成首条在 t0 立即发，之后按间隔推进。
+
 ## 落地证据
 
 - 脚本：`scripts/s0_bootstrap.sh`（幂等，逐步硬门禁；已含 STEP 2b 编译器检查）
 - 单条生成：`scripts/s0_single_generation.py`，产物 `artifacts/logs/s0_gen_20261208-113740/`（gitignore）
+- 服务验收：`scripts/s0_verify_service.py`，产物 `artifacts/logs/s0_svc4/`（PASS）
+- token 预算扫描：`scripts/s0_sweep_token_budget.py`，产物 `artifacts/logs/s0_budget_sweep2/sweep.json`
+- GPU 对齐：`scripts/s0_gpu_align.py`，产物 `artifacts/logs/s0_gpu_align3/align.json`（PASS）
+- 到达率标定：`scripts/s0_calibrate_arrival.py`，产物 `artifacts/logs/s0_calibration2/`（calibration.json + 每档 records）
 - 原始输出：`artifacts/logs/s0_20261208-103801/facts.json`（gitignore，不随仓库走，关键值已回填 `PLAN.md` §3）
 - 版本锁定：Python 3.12.16 / uv 0.13.10 / vLLM 0.34.0 / torch 2.14.0+cu130 / CUDA runtime 13.0 / driver 621.24 / gcc 15.2.0
 
