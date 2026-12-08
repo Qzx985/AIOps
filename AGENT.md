@@ -10,9 +10,10 @@
    - `--quantization fp8`（权重）：Ampere 上只能走 Marlin 反量化路径，**省显存不省算力，且会改变 prefill 计算路径、移动本实验要测的转折点**，本项目禁用。
 2. WSL2 与 Windows **共享显存**，桌面已占约 2.4 GB。显存相关参数（`gpu_memory_utilization`、`max_num_seqs`、token 预算）一律实测反推，不许抄默认值。
 3. 环境固定：WSL2 + Python 3.12 + vLLM + **Qwen3-8B**。换模型或引擎版本即新的实验组，不许与旧 run 混比。
-4. batch 上限由 KV 容量反推，不许拍魔数。Qwen3-8B 实测 **144.0 KiB/token**（2×36 层×8 kv_heads×128 head_dim×2 B），`--max-model-len 2048` + `gpu_memory_utilization 0.85` 下 vLLM 实测 `GPU KV cache size = 26,624 tokens`（416 blocks × 64）。
-   - 约束式：`批内条数 × 批内平均 token ≤ 26,624`；均匀 2048 时上限 13 条。
-   - 换上下文长度或换 util 都必须重新实测，不许按比例外推。
+4. batch 上限由 KV 容量反推，不许拍魔数。Qwen3-8B 实测 **144.0 KiB/token**（2×36 层×8 kv_heads×128 head_dim×2 B）。
+   - **KV 池容量取决于缓存开关**：默认配置（prefix caching + chunked prefill 全开）实测 26,624 token；本项目最终配置（两个都关）实测 **32,256 token**（504 blocks × 64）。报数字时必须带上配置前提。
+   - 约束式：`批内条数 × 批内平均 token ≤ 32,256`；均匀 2048 时上限 15 条。
+   - 换上下文长度、换 util、换缓存开关都必须重新实测，不许按比例外推。
 
 ## B. 实验纪律
 

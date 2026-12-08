@@ -1,0 +1,44 @@
+# conf/service/default.yaml — 服务默认配置（S0 定稿）
+#
+# 规则（AGENT.md B.5 / B.11）：改这里任何一项 = 新的 run 组，必须新 manifest。
+# 数值来源见 PLAN.md §3，均为 2026-12-08 在本机实测，不许抄默认值。
+
+model: /home/administrator/models/Qwen3-8B
+model_revision: b968826d9c46dd6066d109eabc6255188de91218
+
+# A.1：Ampere 原生支持 bf16，数值范围比 fp16 安全；不用任何量化
+dtype: bfloat16
+
+# A.2：实测反推。请求 20.4 GiB，峰值 23.4/24.0 GiB，桌面占 ~2.6 GB
+# 默认 0.9 会因 free < requested 在启动时直接 ValueError
+gpu_memory_utilization: 0.85
+
+# 由"最长输入 + 输出"反推。模型原生 40960，本项目不需要
+max_model_len: 2048
+
+# D8：此值同时是组批器的每批条数上限与引擎 --max-num-seqs
+# 关掉下方两个缓存开关后实测 KV 池 = 32,256 token（504 blocks × 64），
+# 2048 均匀上下文上限 = 32256/2048 = 15.75 -> 取 15（批内总 token 30720，余 1536）
+# S2 会按实际长短分布重算：批内条数 × 批内平均 token ≤ 32,256
+max_num_seqs: 15
+
+# 这两个默认是 True，必须显式关掉，否则 S3 的 prefill 结论不成立：
+# - prefix caching 会让相同前缀跳过 prefill
+# - chunked prefill 会把 prefill 切块并与 decode 混批，破坏 barrier 组批"整批同时 prefill"的前提
+enable_prefix_caching: false
+enable_chunked_prefill: false
+
+# 关掉就取不到 RequestOutput.metrics，第二路校验会全空
+disable_log_stats: false
+
+# 贪心解码，同输入同输出，便于把今天的输出当回归基线
+seed: 0
+
+trust_remote_code: false
+
+# 服务自身
+host: 127.0.0.1
+port: 8000
+
+# 五段计时落盘位置（S1 换成 SQLite，见 PLAN §5）
+trace_dir: artifacts/traces

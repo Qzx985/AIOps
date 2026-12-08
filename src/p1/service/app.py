@@ -1,0 +1,309 @@
+"""FastAPI + SSE 流式推理服务（S0 第 5–6 步）。
+
+一条请求的生命周期：
+    arrived(handler 入口) -> tokenize(单列计时) -> enqueued(准入队列)
+    -> [dispatcher 取走] processing_start -> 引擎 prefill -> first_token
+    -> decode -> finish -> 落 JSONL
+
+S2 会把 dispatcher 换成 barrier 组批器；准入队列与五段打点的位置不变，
+所以这里先把队列/dispatcher 的结构搭好，而不是直接调引擎。
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import time
+import uuid
+from contextlib import asynccontextmanager
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse, StreamingResponse
+
+from p1.metrics import timing
+from p1.service.config import ServiceConfig
+from p1.service.engine import EngineService
+
+CONFIG_ENV = "P1_CONFIG"
+
+
+def now_ns() -> int:
+    return time.perf_counter_ns()
+
+
+@dataclass
+class ReqRecord:
+    # 身份
+    request_id: str
+    max_tokens: int
+    temperature: float
+    # 五段（AGENT.md B.7，缺就是缺，不补 0）
+    arrived_ns: int
+    enqueued_ns: int | None = None
+    processing_start_ns: int | None = None
+    first_token_ns: int | None = None
+    finish_ns: int | None = None
+    # 单列的量
+    prompt_tokens: int | None = None
+    tokenize_ms: float | None = None
+    output_tokens: int | None = None
+    finish_reason: str | None = None
+    # 第二路（引擎内时间戳）
+    engine_metrics: dict[str, Any] | None = None
+    error: str | None = None
+    # 内部
+    prompt_text: str = ""
+    prompt_ids: list[int] = field(default_factory=list)
+    events: asyncio.Queue = field(default_factory=asyncio.Queue, compare=False)
+
+    def header(self) -> dict[str, Any]:
+        return {"type": "start", "request_id": self.request_id}
+
+
+def _metrics_dict(out: Any) -> dict[str, Any] | None:
+    m = getattr(out, "metrics", None)
+    if m is None:
+        return None
+    try:
+        return asdict(m)
+    except TypeError:
+        return None
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    cfg = ServiceConfig.load(app.state.config_path)
+    app.state.cfg = cfg
+
+    session_dir = cfg.trace_path() / f"session-{time.strftime('%Y%m%d-%H%M%S')}"
+    session_dir.mkdir(parents=True, exist_ok=True)
+    app.state.session_dir = session_dir
+    app.state.trace_fp = open(session_dir / "requests.jsonl", "w", encoding="utf-8")
+    app.state.trace_lock = asyncio.Lock()
+    app.state.admit_q = asyncio.Queue()
+    app.state.running = set()
+
+    app.state.engine = await EngineService.create(cfg)
+    print(f"[startup] engine ready in {app.state.engine.startup_seconds}s", flush=True)
+    print(f"[startup] traces -> {session_dir}", flush=True)
+
+    dispatcher = asyncio.create_task(_dispatch_loop(app), name="dispatcher")
+    app.state.dispatcher = dispatcher
+
+    try:
+        yield
+    finally:
+        dispatcher.cancel()
+        try:
+            await dispatcher
+        except asyncio.CancelledError:
+            pass
+        await app.state.engine.shutdown()
+        app.state.trace_fp.close()
+
+
+async def _dispatch_loop(app: FastAPI) -> None:
+    """准入队列 -> 引擎。S2 用 barrier 组批器替换本函数。"""
+    q: asyncio.Queue = app.state.admit_q
+    while True:
+        rec: ReqRecord = await q.get()
+        rec.processing_start_ns = now_ns()
+        task = asyncio.create_task(_run_one(app, rec))
+        app.state.running.add(task)
+        task.add_done_callback(app.state.running.discard)
+
+
+async def _run_one(app: FastAPI, rec: ReqRecord) -> None:
+    engine: EngineService = app.state.engine
+    last_text = ""
+    try:
+        async for out in engine.stream(
+            rec.prompt_ids, rec.prompt_text, rec.max_tokens, rec.request_id,
+            temperature=rec.temperature,
+        ):
+            seq = out.outputs[0] if out.outputs else None
+            if seq is not None and rec.first_token_ns is None and len(seq.token_ids) > 0:
+                rec.first_token_ns = now_ns()
+
+            text = seq.text if seq is not None else ""
+            delta = text[len(last_text):] if text.startswith(last_text) else text
+            last_text = text
+            if delta:
+                await rec.events.put({"type": "delta", "text": delta})
+
+            if out.finished:
+                rec.finish_ns = now_ns()
+                rec.output_tokens = len(seq.token_ids) if seq is not None else 0
+                rec.finish_reason = seq.finish_reason if seq is not None else None
+                rec.engine_metrics = _metrics_dict(out)
+                break
+    except Exception as e:  # noqa: BLE001
+        rec.error = f"{type(e).__name__}: {e}"
+        await rec.events.put({"type": "error", "message": rec.error})
+    finally:
+        if rec.finish_ns is None:
+            rec.finish_ns = now_ns()
+        await _persist(app, rec)
+        await rec.events.put({"type": "__end__"})
+
+
+def _build_row(rec: ReqRecord) -> dict[str, Any]:
+    """一条请求的完整结果。SSE 的 done 事件与落盘 JSONL 用同一份，避免两处走样。"""
+    raw = {
+        "arrived_ns": rec.arrived_ns,
+        "enqueued_ns": rec.enqueued_ns,
+        "processing_start_ns": rec.processing_start_ns,
+        "first_token_ns": rec.first_token_ns,
+        "finish_ns": rec.finish_ns,
+        "output_tokens": rec.output_tokens,
+    }
+    ours = timing.derive(raw)
+    theirs = timing.engine_segments(rec.engine_metrics, rec.arrived_ns)
+    points = timing.engine_points(rec.engine_metrics)
+    return {
+        "request_id": rec.request_id,
+        **raw,
+        "prompt_tokens": rec.prompt_tokens,
+        "tokenize_ms": rec.tokenize_ms,
+        "output_tokens": rec.output_tokens,
+        "finish_reason": rec.finish_reason,
+        "max_tokens": rec.max_tokens,
+        "timings_ms": ours,
+        "engine_metrics_s": rec.engine_metrics,
+        "engine_segments_ms": theirs,
+        "engine_points": points,
+        "align_ms": timing.alignment(ours, theirs),
+        "points_align_ms": timing.point_deltas(raw, points),
+        "error": rec.error,
+    }
+
+
+async def _persist(app: FastAPI, rec: ReqRecord) -> None:
+    row = _build_row(rec)
+    async with app.state.trace_lock:
+        fp = app.state.trace_fp
+        fp.write(json.dumps(row, ensure_ascii=False) + "\n")
+        fp.flush()
+
+
+def build_app(config_path: str | None = None) -> FastAPI:
+    app = FastAPI(title="p1 inference service", lifespan=lifespan)
+    app.state.config_path = config_path or os.environ.get(CONFIG_ENV)
+
+    @app.get("/healthz")
+    async def healthz() -> JSONResponse:
+        eng = getattr(app.state, "engine", None)
+        return JSONResponse(
+            {
+                "status": "ok" if eng is not None else "starting",
+                "ready": eng is not None,
+                "startup_seconds": getattr(eng, "startup_seconds", None),
+                "queue_depth": app.state.admit_q.qsize() if hasattr(app.state, "admit_q") else None,
+            }
+        )
+
+    @app.get("/info")
+    async def info() -> JSONResponse:
+        eng = getattr(app.state, "engine", None)
+        if eng is None:
+            return JSONResponse({"status": "starting"}, status_code=503)
+        d = eng.info()
+        d["kv_cache_tokens_hint"] = 26624
+        d["session_dir"] = str(app.state.session_dir)
+        return JSONResponse(d)
+
+    @app.post("/generate")
+    async def generate(request: Request) -> Any:
+        # 越早打 arrived 越好：这里在解析 body 之前
+        arrived_ns = now_ns()
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            return JSONResponse({"error": "body must be JSON"}, status_code=400)
+
+        prompt = body.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip():
+            return JSONResponse({"error": "prompt must be non-empty string"}, status_code=400)
+        max_tokens = int(body.get("max_tokens", 64))
+        if max_tokens <= 0:
+            return JSONResponse({"error": "max_tokens must be > 0"}, status_code=400)
+        temperature = float(body.get("temperature", 0.0))
+        request_id = str(body.get("request_id") or f"r-{uuid.uuid4().hex[:12]}")
+
+        engine: EngineService = app.state.engine
+        if engine is None:
+            return JSONResponse({"error": "engine not ready"}, status_code=503)
+
+        rec = ReqRecord(
+            request_id=request_id,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            arrived_ns=arrived_ns,
+            prompt_text=prompt,
+        )
+        rec.prompt_ids, rec.tokenize_ms = engine.tokenize(prompt)
+        rec.prompt_tokens = len(rec.prompt_ids)
+        rec.enqueued_ns = now_ns()
+        app.state.admit_q.put_nowait(rec)
+
+        async def sse():
+            yield f"data: {json.dumps(rec.header(), ensure_ascii=False)}\n\n"
+            while True:
+                ev = await rec.events.get()
+                if ev["type"] == "__end__":
+                    row = _build_row(rec)
+                    final = {
+                        "type": "done",
+                        "request_id": rec.request_id,
+                        "prompt_tokens": rec.prompt_tokens,
+                        "tokenize_ms": rec.tokenize_ms,
+                        "output_tokens": rec.output_tokens,
+                        "finish_reason": rec.finish_reason,
+                        "timings_ms": row["timings_ms"],
+                        "engine_segments_ms": row["engine_segments_ms"],
+                        "align_ms": row["align_ms"],
+                        "points_align_ms": row["points_align_ms"],
+                        "error": rec.error,
+                    }
+                    yield f"data: {json.dumps(final, ensure_ascii=False)}\n\n"
+                    break
+                yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
+
+        return StreamingResponse(
+            sse(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    return app
+
+
+app = build_app()
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--config", default=None)
+    ap.add_argument("--host", default=None)
+    ap.add_argument("--port", type=int, default=None)
+    args = ap.parse_args()
+
+    cfg = ServiceConfig.load(args.config)
+    application = build_app(args.config)
+    import uvicorn
+
+    uvicorn.run(
+        application,
+        host=args.host or cfg.host,
+        port=args.port or cfg.port,
+        log_level="info",
+    )
+
+
+if __name__ == "__main__":
+    main()

@@ -47,9 +47,9 @@
 | 模型权重 revision | `hf download --revision` | `b968826d9c46dd6066d109eabc6255188de91218`（Qwen/Qwen3-8B，本地 `~/models/Qwen3-8B`） |
 | 权重实际体积 | 文件对账 | `16,381,516,776 B = 15.26 GiB`（5 分片，逐片 size 与 HF 元数据一致） |
 | `gpu_memory_utilization` | 实测，从 0.85 起 | **0.85**：请求 20.4 GiB，实占（权重 15.32 + 激活峰值 1.27 + CUDAGraph 0.13 + KV 3.81）；启动后设备剩 ~1.2 GiB 给桌面 |
-| KV 池可容纳 token 数 | vLLM 启动日志 `GPU KV cache size` | **26,624 tokens**（416 blocks × block_size 64）；`Available KV cache memory 3.81 GiB` |
+| KV 池可容纳 token 数 | vLLM 启动日志 `GPU KV cache size` | **32,256 tokens**（504 blocks × block_size 64，**最终 conf 下实测**）。默认缓存开关全开时为 26,624 —— 报数必须带配置前提 |
 | `max_model_len` | 由最长输入+输出反推 | **2048**（已跑通；模型原生支持 40960，但我们不需要） |
-| `max_num_seqs`（=batch 上限） | 由 KV 容量反推 | **约束式：批内条数 × 批内平均 token ≤ 26,624**。均匀 2048 时候选上限 13 条（vLLM 自报 `Maximum concurrency 13.00x`）；短输入为主时可按平均 token 重算，S2 定稿 |
+| `max_num_seqs`（=batch 上限） | 由 KV 容量反推 | **15**（32,256 / 2048 = 15.75 → 15，批内总 token 30,720）。约束式：批内条数 × 批内平均 token ≤ 32,256，S2 按负荷分布重算 |
 | token 预算上限 | 同上 | `TODO`（S2 随组批器一起定，与上式同源） |
 | 峰值显存（加载 + 单条生成） | `nvidia-smi` | 加载后 **23,121 MiB**，生成后 **23,414 MiB**（总 24,576）；`torch.cuda` 计数不可用见注 |
 | 短请求 SLO（P95 TTFT） | S0 实测基线后定 | `TODO` → 写入 `conf/slo.yaml` |
@@ -97,10 +97,10 @@
 - [x] `uv venv --python 3.12` + 装 vLLM
 - [x] `torch.cuda.is_available()` 通过
 - [x] 单条 prompt 生成通过，记录峰值显存与 KV cache size（短 11 tok / 长 384 tok 两条均出 64 token；KV 26,624、峰值 23,414 MiB、后端 FLASH_ATTN）
-- [ ] FastAPI + SSE 流式接口跑通
-- [ ] 五段计时打点（`perf_counter_ns`）
-- [ ] CUDA event / NVTX 打点，与五段计时对齐验证（偏差 < 5 ms）
-- [ ] tokenize 耗时单独打点
+- [x] FastAPI + SSE 流式接口跑通（`/healthz` `/info` `/generate`；request_id 原样回传；delta 拼回文本与 output_tokens 一致）
+- [x] 五段计时打点（`perf_counter_ns`）（`src/p1/metrics/timing.py` 为唯一定义处，服务端落 JSONL）
+- [ ] CUDA event / NVTX 打点，与五段计时对齐验证（偏差 < 5 ms）（**CPU 双路已完成：prefill Δ≈1.6 ms、ttft Δ≈0.8 ms；GPU 事件侧 nsys 未装，待办**）
+- [x] tokenize 耗时单独打点（服务内自己 tokenize 再把 ids 交引擎，CPU 时间完整归我方；实测 11/201/16 token → 0.198 / 0.618 / 0.225 ms，独立成列不入 prefill）
 - [ ] 预实验标定三档到达率
 - [ ] 回填 §3，写 `conf/service/default.yaml` 与 `conf/slo.yaml` 并 commit
 
@@ -231,6 +231,7 @@ D:\AIOps\
 | 12-08 | S0 | 清单 1–3 落地：cc8.6/24 GB 确认；Python 3.12.16 venv（ext4）+ vLLM 0.34.0 + torch 2.14.0+cu130；`torch.cuda` 与 bf16 自检通过；vLLM 平台自检 `NvmlCudaPlatform`、cap 8.6。环境决策见 `docs/adr/0001` | G0 未过（待五段计时 + CUDA event 对齐） | — | S0 第 4 步：单条 prompt 生成，记 KV cache size / 峰值显存 |
 | 12-08 | S0 | Qwen3-8B 权重落地 `~/models/Qwen3-8B`（rev `b968826`，15.26 GiB，5 分片逐片 size 对账 + safetensors 头解析 + index 映射 + tokenizer 实转全 PASS）。Xet 通道失败一次，`HF_HUB_DISABLE_XET=1` 续传成功（见 ADR 0001 D-5） | G0 未过 | — | S0 第 4 步上半：vLLM 加载模型跑单条生成 |
 | 12-08 | S0 | 清单 4 完成：单条生成跑通（短 11 tok、长 384 tok，各出 64 token，greedy）。加载 40.1 s（含 torch.compile 11.7 s）；KV 26,624 token / 3.81 GiB；峰值 23,414 MiB；后端 **FLASH_ATTN**（证实 FlashInfer 缺失无影响）。补装 gcc 15.2：`torch.compile` 缺 C 编译器导致首次失败（ADR 0001 D-6）。`AGENT.md` A.4 按实测改为 144 KiB/token + 约束式 | G0 未过（待五段计时 + CUDA event 对齐） | — | S0 第 5 步：FastAPI + SSE 流式接口 |
+| 12-08 | S0 | 清单 5–6、8 完成：`/healthz` `/info` `/generate`(SSE) 跑通，三条用例 PASS；五段打点落 JSONL，第二路取 vLLM `RequestStateStats`；双路对齐 prefill Δ≈1.6 ms、ttft Δ≈0.8 ms、逐点差 <1 ms；tokenize 单列 0.198–0.618 ms。**关掉缓存开关后 KV 池 26,624→32,256**，`max_num_seqs` 改 15。踩坑：engine `arrival_time` 是 wall clock，与其他 monotonic 时间戳混算得 -1.79e12 ms（ADR 0001 D-8） | G0 未过（差分项：GPU 事件侧） | — | S0 第 7 步：GPU 事件对齐（nsys 或退化为 cuda.Event 上界 + known_gaps） |
 
 > 每次收工追加一行。跨会话接手时，只看本表最后一行 + §5 未勾选的项。
 

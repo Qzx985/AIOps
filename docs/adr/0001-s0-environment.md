@@ -107,6 +107,37 @@ vLLM 0.34 默认 `compilation_config.mode = VLLM_COMPILE`（inductor 后端）�
 
 vLLM V1 把引擎放在独立 `EngineCore` 进程，主进程里 `torch.cuda.memory_allocated()` 恒为 **0.0 MiB**。第一次跑出来的 facts 里这个字段是 0，不是测量失败，是架构决定的。所有显存结论一律用 `nvidia-smi`（与 D-4 同一条口径）。
 
+### D-8 引擎时间戳有两个时钟域，混算会得到 -1.79e12 ms
+
+第一版双路对齐跑出来的 `ttft` 第二路是 `-1796701942717.53` ms。原因是 vLLM `RequestStateStats` 里：
+
+| 字段 | 时钟 |
+|---|---|
+| `queued_ts` / `scheduled_ts` / `first_token_ts` / `last_token_ts` | `time.monotonic()`，与本进程 `perf_counter_ns()` **同域**（同机同 CLOCK_MONOTONIC），可直接相减 |
+| `arrival_time` | **wall clock（epoch 秒）**，量级 ~1.79e9 |
+
+减了 `arrival_time` 就得到 -1.79e9 秒。这正是 AGENT.md B.6 说的"跨进程时钟偏移单列，不许混进耗时差值"。
+
+修法（已落在 `src/p1/metrics/timing.py`）：
+- 段级量只用 monotonic 四个点；
+- 引擎侧 ttft = `first_token_ts` − **我们的 arrived**（同域），而不是减 `arrival_time`；
+- `engine_points()` 把 `arrival_wallclock_s` 单独拎出来并标注"不同域"，不参与任何减法；
+- 验收脚本加了一条硬断言：两路 `first_token` 差必须 < 50 ms，否则判定"又把 wall clock 混进来了"。真混了会差 ~1.8e9 ms，一眼可辨。
+
+### D-9 缓存开关会改变 KV 池容量（26,624 → 32,256）
+
+关掉 `enable_prefix_caching` 与 `enable_chunked_prefill` 后，同一 util 0.85 下 KV 池从 416 blocks（26,624 token）涨到 **504 blocks（32,256 token）**，+21%。
+
+原因：两个开关都会额外占显存（prefix cache 的 block 池、chunked prefill 的额外 workspace 与更大的激活峰值），关掉后省下的显存全进了 KV 池。
+
+后果：**任何 KV 容量数字都必须带配置前提**，否则跨 run 不可比。`max_num_seqs` 也随之从 13 改为 15（32,256/2048）。
+
+### D-10 首个请求有 10–70 ms 的一次性开销
+
+服务启动后的第一条请求，我方 `queue_wait` 明显偏高：三次测得 69.7 ms / 10.8 ms / 10.3 ms，之后所有请求稳定在 0.06–0.10 ms。引擎侧 `queued→scheduled` 始终 ≈0.01 ms，所以这段延迟发生在**我方服务进程**（首次生成路径的懒初始化），不是引擎排队。
+
+处理：验收脚本固定先发一条 warmup 请求并单独记录；S3 每个 run 开始时也必须发 warmup 并把它剔出统计，否则低到达率窗口里它会被算进 P95。
+
 ## 落地证据
 
 - 脚本：`scripts/s0_bootstrap.sh`（幂等，逐步硬门禁；已含 STEP 2b 编译器检查）
@@ -127,5 +158,19 @@ vLLM V1 把引擎放在独立 `EngineCore` 进程，主进程里 `torch.cuda.mem
 | KV 池 | 3.81 GiB = **26,624 token**（416 blocks × 64）；2048 上下文下并发上限 13.00x |
 | 峰值显存（nvidia-smi） | 加载后 23,121 MiB → 生成后 23,414 MiB / 24,576 |
 | 单条延迟 | 短 11 tok → 64 tok 用 1.40 s；长 384 tok → 64 tok 用 1.49 s |
+
+### 服务与五段计时实测（2026-12-08，`conf/service/default.yaml`，3 次连续运行一致）
+
+| 项 | 值 |
+|---|---|
+| 启动到 ready | 首个进程 45 s，之后 22 s / 32 s（torch.compile 缓存命中，`startup_seconds` 17.5 s） |
+| KV 池 | **32,256 token**（504 × 64）—— 关掉两个缓存开关后的容量 |
+| 双路对齐（段级，我方−引擎） | prefill Δ 1.5–1.7 ms；ttft Δ 0.8–0.9 ms；decode_span Δ −0.1~−0.2 ms |
+| 双路对齐（逐点，ms） | enqueued −0.8、processing_start −0.7、first_token +0.8、finish +0.6 |
+| tokenize（单列） | 11 tok / 201 tok / 16 tok → 0.225 / 0.618 / 0.198 ms |
+| 单流 decode 速率 | ≈42.2 tok/s |
+| 首请求额外开销 | warmup 的 `queue_wait` 10.3 ms，其后稳定 0.07 ms（D-10） |
+
+> 逐点差 <1 ms 证明两路同域且观测开销可忽略；段级 prefill 差 ~1.6 ms 来自"我方 processing_start 早于引擎 scheduled_ts"，属正常链路延迟，不是计时错误。
 
 > 版本一旦变了就是新的实验组（AGENT.md A.3），不许与旧 run 混比。
