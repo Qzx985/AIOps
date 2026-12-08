@@ -50,7 +50,7 @@
 | KV 池可容纳 token 数 | vLLM 启动日志 `GPU KV cache size` | **32,256 tokens**（504 blocks × block_size 64，**最终 conf 下实测**）。默认缓存开关全开时为 26,624 —— 报数必须带配置前提 |
 | `max_model_len` | 由最长输入+输出反推 | **2048**（已跑通；模型原生支持 40960，但我们不需要） |
 | `max_num_seqs`（=batch 上限） | 由 KV 容量反推 | **15**（32,256 / 2048 = 15.75 → 15，批内总 token 30,720）。约束式：批内条数 × 批内平均 token ≤ 32,256，S2 按负荷分布重算 |
-| token 预算上限 | 同上 | `TODO`（S2 随组批器一起定，与上式同源） |
+| token 预算上限 | 同上 | **待测**：`max_num_batched_tokens` 默认 2048，装不下 15×200 的批；需实测能容纳目标 batch 且不 OOM 的值（ADR 0001 D-11），S2 前必须定 |
 | 峰值显存（加载 + 单条生成） | `nvidia-smi` | 加载后 **23,121 MiB**，生成后 **23,414 MiB**（总 24,576）；`torch.cuda` 计数不可用见注 |
 | 短请求 SLO（P95 TTFT） | S0 实测基线后定 | `TODO` → 写入 `conf/slo.yaml` |
 | tokenize 单条耗时 | 单独打点 | `TODO` |
@@ -66,6 +66,10 @@
 >
 > KV 容量可复现性：vLLM 0.34 的 extensible KV cache 按"预热+CUDA graph 之后实测的空闲显存"定容，桌面占用波动会让 KV 大小在 run 之间漂移（本例 3.81 GiB / 26,624 token）。
 > 若 S3 发现组批上限在 run 之间不稳，改用显式 `--kv-cache-memory` 钉死（vLLM 建议值 3,789,221,069 B），使 batch 上限成为常量而不是观测量。
+>
+> **`max_num_batched_tokens` 是第二道闸（2026-12-08 查出，见 ADR 0001 D-11）**：vLLM 默认 2048，且 `enable_chunked_prefill=False` 时取 `max(max_model_len, 2048)`。
+> 单步最多调度 2048 token，所以"15 条 × 200 token = 3000"这一批会被拆到两个 step prefill，D6 的整批同时 prefill 与 G2 的边界验证都会失效。
+> 因此 `max_num_batched_tokens` 必须显式设定，并与 KV 池争显存——这就是下面 token 预算那一行要测的东西，且**必须在 S2 之前测完**。
 >
 > 规则要求：这些数字一旦写入 `conf/` 并 commit，就只能新增版本，不许原地改。
 

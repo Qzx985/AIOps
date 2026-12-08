@@ -138,6 +138,31 @@ vLLM V1 把引擎放在独立 `EngineCore` 进程，主进程里 `torch.cuda.mem
 
 处理：验收脚本固定先发一条 warmup 请求并单独记录；S3 每个 run 开始时也必须发 warmup 并把它剔出统计，否则低到达率窗口里它会被算进 P95。
 
+### D-11 关掉 chunked prefill 后，`max_num_batched_tokens` 成了第二道闸
+
+vLLM 0.34 里（`vllm/engine/arg_utils.py` 3228–3238）：
+
+- 默认 `max_num_batched_tokens = 2048`（`SchedulerConfig.DEFAULT_MAX_NUM_BATCHED_TOKENS`）；
+- 当 `enable_chunked_prefill=False` 且未显式给值时，取 `max(max_model_len, 2048)` —— 我们 `max_model_len=2048`，所以**实际就是 2048**。
+
+含义：**单步最多调度 2048 个 token**。因为 chunked prefill 关了，一个请求的 prefill 必须整段落在同一个 step 里。
+
+后果（直接打脸 D6）：
+
+```
+目标 batch = 15 条 × 200 token = 3000 token > 2048
+-> 引擎只会在第一步 prefill 约 10 条，剩下 5 条排到第二步
+-> "整批同时提交 = 整批同时 prefill" 不成立
+-> G2 的"批次边界与引擎侧执行一致"必然验证失败
+```
+
+所以 **token 预算不是 S2 的可选项，是 S0 必须给出的数**：批内 `sum(prompt_tokens)` 必须 ≤ `max_num_batched_tokens`，而这个值要和 KV 池抢显存：
+
+- 关掉 chunked prefill 让 KV 从 26,624 涨到 32,256 的部分原因，正是引擎按 `max_num_batched_tokens=2048` 分配的激活/临时 buffer 变小了；
+- 把 token 预算抬上去，这块显存会被吃回去，KV 池相应缩小。
+
+**待测**：在 `util=0.85`、`max_num_seqs=15` 下，把 `max_num_batched_tokens` 从 2048 逐步抬高（4096 / 8192 / 目标 batch 总量），记录每次的激活峰值、KV token 数、是否 OOM，取"能装下目标 batch 且留得住桌面显存"的值。这就是 PLAN §3 的"token 预算上限"。
+
 ## 落地证据
 
 - 脚本：`scripts/s0_bootstrap.sh`（幂等，逐步硬门禁；已含 STEP 2b 编译器检查）
