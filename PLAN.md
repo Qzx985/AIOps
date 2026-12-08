@@ -47,10 +47,10 @@
 | 模型权重 revision | `hf download --revision` | `b968826d9c46dd6066d109eabc6255188de91218`（Qwen/Qwen3-8B，本地 `~/models/Qwen3-8B`） |
 | 权重实际体积 | 文件对账 | `16,381,516,776 B = 15.26 GiB`（5 分片，逐片 size 与 HF 元数据一致） |
 | `gpu_memory_utilization` | 实测，从 0.85 起 | **0.85**：请求 20.4 GiB，实占（权重 15.32 + 激活峰值 1.27 + CUDAGraph 0.13 + KV 3.81）；启动后设备剩 ~1.2 GiB 给桌面 |
-| KV 池可容纳 token 数 | vLLM 启动日志 `GPU KV cache size` | **32,256 tokens**（504 blocks × block_size 64，**最终 conf 下实测**）。默认缓存开关全开时为 26,624 —— 报数必须带配置前提 |
+| KV 池可容纳 token 数 | vLLM 启动日志 `GPU KV cache size` | **20,992 tokens**（328 blocks × 64，**最终 conf：util 0.85 + token 预算 16384 + 缓存开关全关**）。同一 util 下它随 token 预算与桌面占用漂移：预算 2048→32,256、8192→28,672、16384→20,992；且同一预算两次跑还会差 16%（27,136 vs 32,256）。**报数必须带这三个前提** |
 | `max_model_len` | 由最长输入+输出反推 | **2048**（已跑通；模型原生支持 40960，但我们不需要） |
-| `max_num_seqs`（=batch 上限） | 由 KV 容量反推 | **15**（32,256 / 2048 = 15.75 → 15，批内总 token 30,720）。约束式：批内条数 × 批内平均 token ≤ 32,256，S2 按负荷分布重算 |
-| token 预算上限 | 同上 | **待测**：`max_num_batched_tokens` 默认 2048，装不下 15×200 的批；需实测能容纳目标 batch 且不 OOM 的值（ADR 0001 D-11），S2 前必须定 |
+| `max_num_seqs`（=batch 上限） | 由 KV 容量反推 | **15**（条数上限）。实际每批条数还要过 token 闸：`batch = min(15, KV_tokens/批内平均token, 16384/批内平均token)` → 200 tok 时 15 条、1000 tok 时 15 条、2048 tok 时 8 条 |
+| token 预算上限 | 同上 | **16,384**（`max_num_batched_tokens`）。取这个值不是为了更大吞吐，是为了让约束来自 KV 与条数上限而不是调度预算：4096 时 15×1000 只能进 4 条（配置假象），16384 时能进 15 条（物理约束） |
 | 峰值显存（加载 + 单条生成） | `nvidia-smi` | 加载后 **23,121 MiB**，生成后 **23,414 MiB**（总 24,576）；`torch.cuda` 计数不可用见注 |
 | 短请求 SLO（P95 TTFT） | S0 实测基线后定 | `TODO` → 写入 `conf/slo.yaml` |
 | tokenize 单条耗时 | 单独打点 | `TODO` |
@@ -236,6 +236,7 @@ D:\AIOps\
 | 12-08 | S0 | Qwen3-8B 权重落地 `~/models/Qwen3-8B`（rev `b968826`，15.26 GiB，5 分片逐片 size 对账 + safetensors 头解析 + index 映射 + tokenizer 实转全 PASS）。Xet 通道失败一次，`HF_HUB_DISABLE_XET=1` 续传成功（见 ADR 0001 D-5） | G0 未过 | — | S0 第 4 步上半：vLLM 加载模型跑单条生成 |
 | 12-08 | S0 | 清单 4 完成：单条生成跑通（短 11 tok、长 384 tok，各出 64 token，greedy）。加载 40.1 s（含 torch.compile 11.7 s）；KV 26,624 token / 3.81 GiB；峰值 23,414 MiB；后端 **FLASH_ATTN**（证实 FlashInfer 缺失无影响）。补装 gcc 15.2：`torch.compile` 缺 C 编译器导致首次失败（ADR 0001 D-6）。`AGENT.md` A.4 按实测改为 144 KiB/token + 约束式 | G0 未过（待五段计时 + CUDA event 对齐） | — | S0 第 5 步：FastAPI + SSE 流式接口 |
 | 12-08 | S0 | 清单 5–6、8 完成：`/healthz` `/info` `/generate`(SSE) 跑通，三条用例 PASS；五段打点落 JSONL，第二路取 vLLM `RequestStateStats`；双路对齐 prefill Δ≈1.6 ms、ttft Δ≈0.8 ms、逐点差 <1 ms；tokenize 单列 0.198–0.618 ms。**关掉缓存开关后 KV 池 26,624→32,256**，`max_num_seqs` 改 15。踩坑：engine `arrival_time` 是 wall clock，与其他 monotonic 时间戳混算得 -1.79e12 ms（ADR 0001 D-8） | G0 未过（差分项：GPU 事件侧） | — | S0 第 7 步：GPU 事件对齐（nsys 或退化为 cuda.Event 上界 + known_gaps） |
+| 12-08 | S0 | token 预算扫描（2048/4096/8192/16384）：2048 下 15×200 被拆成 1+10+4，4096 起同 step 可进 14（落单的 1 是客户端逐条提交）。定 `max_num_batched_tokens=16384`：让约束回到 KV 20,992 与 seqs 15，而非调度预算假象。长输入 1114 tok 各档均 OK（prefill 255 ms）。**KV 池同预算两次差 16%（27,136 vs 32,256）→ S3 前必须用 `--kv-cache-memory` 钉死**。服务在新配置下复验 PASS | G0 未过 | — | S0 第 7 步：GPU 事件对齐 |
 
 > 每次收工追加一行。跨会话接手时，只看本表最后一行 + §5 未勾选的项。
 

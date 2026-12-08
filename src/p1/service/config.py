@@ -23,6 +23,7 @@ class ServiceConfig:
     dtype: str = "bfloat16"
     gpu_memory_utilization: float = 0.85
     max_model_len: int = 2048
+    max_num_batched_tokens: int = 16384
     max_num_seqs: int = 15
     enable_prefix_caching: bool = False
     enable_chunked_prefill: bool = False
@@ -54,6 +55,7 @@ class ServiceConfig:
             "dtype": self.dtype,
             "gpu_memory_utilization": self.gpu_memory_utilization,
             "max_model_len": self.max_model_len,
+            "max_num_batched_tokens": self.max_num_batched_tokens,
             "max_num_seqs": self.max_num_seqs,
             "enable_prefix_caching": self.enable_prefix_caching,
             "enable_chunked_prefill": self.enable_chunked_prefill,

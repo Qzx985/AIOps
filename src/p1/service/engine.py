@@ -84,6 +84,7 @@ class EngineService:
                 "dtype": self.cfg.dtype,
                 "gpu_memory_utilization": self.cfg.gpu_memory_utilization,
                 "max_model_len": self.cfg.max_model_len,
+                "max_num_batched_tokens": self.cfg.max_num_batched_tokens,
                 "max_num_seqs": self.cfg.max_num_seqs,
                 "enable_prefix_caching": self.cfg.enable_prefix_caching,
                 "enable_chunked_prefill": self.cfg.enable_chunked_prefill,

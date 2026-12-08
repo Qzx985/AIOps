@@ -16,10 +16,18 @@ gpu_memory_utilization: 0.85
 # 由"最长输入 + 输出"反推。模型原生 40960，本项目不需要
 max_model_len: 2048
 
+# 单步可调度的 token 上限（第二道闸，见 ADR 0001 D-11）
+# 2048 时 15x200=3000 的批会被拆成 10+4；4096 起同 step 能装下；
+# 取 16384 是为了让"约束来自 KV 与 max_num_seqs，而不是我们配的调度预算"：
+#   budget 4096 时 15x1000 的批只能进 4 条（被预算卡住，是配置假象）
+#   budget 16384 时 15x1000 能进 15 条（由 KV 20,992 与 seqs 15 决定，物理约束）
+# 代价：KV 池从 32,256 降到 20,992；峰值显存与低预算时基本持平（23.1 vs 23.5 GiB）
+max_num_batched_tokens: 16384
+
 # D8：此值同时是组批器的每批条数上限与引擎 --max-num-seqs
-# 关掉下方两个缓存开关后实测 KV 池 = 32,256 token（504 blocks × 64），
-# 2048 均匀上下文上限 = 32256/2048 = 15.75 -> 取 15（批内总 token 30720，余 1536）
-# S2 会按实际长短分布重算：批内条数 × 批内平均 token ≤ 32,256
+# 条数上限与 token 预算是两个约束，S2 组批器取两者较紧的那个：
+#   batch = min(max_num_seqs, KV_tokens / 批内平均 token, max_num_batched_tokens / 批内平均 token)
+# 短输入 200 tok -> 15 条；1000 tok -> 15 条；2048 tok -> 8 条
 max_num_seqs: 15
 
 # 这两个默认是 True，必须显式关掉，否则 S3 的 prefill 结论不成立：
