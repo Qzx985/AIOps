@@ -135,7 +135,19 @@ PYV="$("$VENV/bin/python" -c 'import sys;print("%d.%d.%d"%sys.version_info[:3])'
 note "venv python: $PYV ($VENV)"
 case "$PYV" in 3.12.*) ;; *) die "venv Python 版本为 $PYV，要求 3.12.x" ;; esac
 
-say "STEP 2b  安装 vLLM（首次约 2~4 GB，耗时可能 10 分钟以上）"
+say "STEP 2b  编译工具链检查（vLLM 默认走 torch.compile/inductor，必须有 C 编译器）"
+if command -v cc >/dev/null 2>&1 || command -v gcc >/dev/null 2>&1; then
+  note "cc: $(command -v cc || command -v gcc)  $(cc --version 2>/dev/null | head -1)"
+  CC_VER="$(cc --version 2>/dev/null | head -1)"
+else
+  note "缺 C 编译器。Ubuntu 26.04 WSL 镜像默认不带，vLLM 会在 EngineCore 初始化时报"
+  note "  torch._inductor.exc.InductorError: Failed to find C compiler"
+  note "修法（需 root）：把 /etc/apt/sources.list.d/ubuntu.sources 的 URI 换成国内镜像后"
+  note "  apt-get update && apt-get install -y build-essential"
+  die "缺 C 编译器（见上）"
+fi
+
+say "STEP 2c  安装 vLLM（首次约 2~4 GB，耗时可能 10 分钟以上）"
 if "$VENV/bin/python" -c 'import vllm' >/dev/null 2>&1; then
   note "vllm 已安装，跳过"
 else
@@ -239,6 +251,7 @@ cat >"$FACTS" <<JSON
     "vllm": "$VLLM_VER",
     "torch": "$TORCH_VER",
     "torch_cuda": "$CUDA_VER",
+    "cc": "${CC_VER:-unknown}",
     "venv": "$VENV",
     "venv_fs": "ext4 (WSL 虚拟盘)，非 /mnt/d drvfs"
   },

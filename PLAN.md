@@ -46,17 +46,26 @@
 | WSL 内可用显存总量 | `nvidia-smi` | `24576 MiB 总 / 21714 MiB 空闲`（桌面占 ~2.6 GB，2026-12-08 实测） |
 | 模型权重 revision | `hf download --revision` | `b968826d9c46dd6066d109eabc6255188de91218`（Qwen/Qwen3-8B，本地 `~/models/Qwen3-8B`） |
 | 权重实际体积 | 文件对账 | `16,381,516,776 B = 15.26 GiB`（5 分片，逐片 size 与 HF 元数据一致） |
-| `gpu_memory_utilization` | 实测，从 0.85 起 | `TODO` |
-| KV 池可容纳 token 数 | vLLM 启动日志 `GPU KV cache size` | `TODO` |
-| `max_model_len` | 由最长输入+输出反推 | `TODO`（预计 2048） |
-| `max_num_seqs`（=batch 上限） | 由 KV 容量反推 | `TODO`（预计 18–22） |
-| token 预算上限 | 同上 | `TODO` |
+| `gpu_memory_utilization` | 实测，从 0.85 起 | **0.85**：请求 20.4 GiB，实占（权重 15.32 + 激活峰值 1.27 + CUDAGraph 0.13 + KV 3.81）；启动后设备剩 ~1.2 GiB 给桌面 |
+| KV 池可容纳 token 数 | vLLM 启动日志 `GPU KV cache size` | **26,624 tokens**（416 blocks × block_size 64）；`Available KV cache memory 3.81 GiB` |
+| `max_model_len` | 由最长输入+输出反推 | **2048**（已跑通；模型原生支持 40960，但我们不需要） |
+| `max_num_seqs`（=batch 上限） | 由 KV 容量反推 | **约束式：批内条数 × 批内平均 token ≤ 26,624**。均匀 2048 时候选上限 13 条（vLLM 自报 `Maximum concurrency 13.00x`）；短输入为主时可按平均 token 重算，S2 定稿 |
+| token 预算上限 | 同上 | `TODO`（S2 随组批器一起定，与上式同源） |
+| 峰值显存（加载 + 单条生成） | `nvidia-smi` | 加载后 **23,121 MiB**，生成后 **23,414 MiB**（总 24,576）；`torch.cuda` 计数不可用见注 |
 | 短请求 SLO（P95 TTFT） | S0 实测基线后定 | `TODO` → 写入 `conf/slo.yaml` |
 | tokenize 单条耗时 | 单独打点 | `TODO` |
 | 三档到达率（low/mid/high） | S0 预实验标定，要求 high 档已出现排队 | `TODO` |
 
 > KV/token 实测口径（2026-12-08，读模型 `config.json` 算得，非估算）：`2 × 36 层 × 8 kv_heads × 128 head_dim × 2 B = 147456 B = 144.0 KiB/token`（bf16）。
 > 比 `AGENT.md` A.4 的粗估"≈128 KiB"高 12.5% —— 反推 `max_num_seqs` 与 token 预算时必须按 144 KiB 算，不能沿用 128 的结论。
+>
+> 显存计数口径（2026-12-08 实测）：vLLM V1 的引擎跑在独立 `EngineCore` 进程里，主进程的 `torch.cuda.memory_allocated/reserved` 恒为 0 —— **峰值显存只能取 `nvidia-smi`**，不许拿 torch 计数写报告。
+>
+> 两个必须先关掉的上游默认值（否则 S3 的 prefill 段会被污染）：
+> `enable_prefix_caching=True`（默认开）——重复前缀会跳过 prefill；`enable_chunked_prefill=True`（默认开）——prefill 会被切块并和 decode 混批，破坏"整批同时 prefill"的前提。两者都要在 S1 的 `conf/service/default.yaml` 里显式关掉并写明理由。
+>
+> KV 容量可复现性：vLLM 0.34 的 extensible KV cache 按"预热+CUDA graph 之后实测的空闲显存"定容，桌面占用波动会让 KV 大小在 run 之间漂移（本例 3.81 GiB / 26,624 token）。
+> 若 S3 发现组批上限在 run 之间不稳，改用显式 `--kv-cache-memory` 钉死（vLLM 建议值 3,789,221,069 B），使 batch 上限成为常量而不是观测量。
 >
 > 规则要求：这些数字一旦写入 `conf/` 并 commit，就只能新增版本，不许原地改。
 
@@ -87,7 +96,7 @@
 - [x] WSL 内 `nvidia-smi`，记录可用显存
 - [x] `uv venv --python 3.12` + 装 vLLM
 - [x] `torch.cuda.is_available()` 通过
-- [ ] 单条 prompt 生成通过，记录峰值显存与 KV cache size（模型权重已落地并校验通过，生成待跑）
+- [x] 单条 prompt 生成通过，记录峰值显存与 KV cache size（短 11 tok / 长 384 tok 两条均出 64 token；KV 26,624、峰值 23,414 MiB、后端 FLASH_ATTN）
 - [ ] FastAPI + SSE 流式接口跑通
 - [ ] 五段计时打点（`perf_counter_ns`）
 - [ ] CUDA event / NVTX 打点，与五段计时对齐验证（偏差 < 5 ms）
@@ -221,6 +230,7 @@ D:\AIOps\
 | 12-07 | 准备 | 任务书解读、决策锁定、`AGENT.md` 与本文档建立 | — | — | S0：WSL 装环境，回填 §3 |
 | 12-08 | S0 | 清单 1–3 落地：cc8.6/24 GB 确认；Python 3.12.16 venv（ext4）+ vLLM 0.34.0 + torch 2.14.0+cu130；`torch.cuda` 与 bf16 自检通过；vLLM 平台自检 `NvmlCudaPlatform`、cap 8.6。环境决策见 `docs/adr/0001` | G0 未过（待五段计时 + CUDA event 对齐） | — | S0 第 4 步：单条 prompt 生成，记 KV cache size / 峰值显存 |
 | 12-08 | S0 | Qwen3-8B 权重落地 `~/models/Qwen3-8B`（rev `b968826`，15.26 GiB，5 分片逐片 size 对账 + safetensors 头解析 + index 映射 + tokenizer 实转全 PASS）。Xet 通道失败一次，`HF_HUB_DISABLE_XET=1` 续传成功（见 ADR 0001 D-5） | G0 未过 | — | S0 第 4 步上半：vLLM 加载模型跑单条生成 |
+| 12-08 | S0 | 清单 4 完成：单条生成跑通（短 11 tok、长 384 tok，各出 64 token，greedy）。加载 40.1 s（含 torch.compile 11.7 s）；KV 26,624 token / 3.81 GiB；峰值 23,414 MiB；后端 **FLASH_ATTN**（证实 FlashInfer 缺失无影响）。补装 gcc 15.2：`torch.compile` 缺 C 编译器导致首次失败（ADR 0001 D-6）。`AGENT.md` A.4 按实测改为 144 KiB/token + 约束式 | G0 未过（待五段计时 + CUDA event 对齐） | — | S0 第 5 步：FastAPI + SSE 流式接口 |
 
 > 每次收工追加一行。跨会话接手时，只看本表最后一行 + §5 未勾选的项。
 

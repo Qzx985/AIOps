@@ -84,10 +84,48 @@ HF 现在默认走 Xet 内容寻址存储，其 CAS 落在 `us.aws.cdn.hf.co`，
 
 后果：**所有拉模型的地方都要带 `HF_HUB_DISABLE_XET=1`**，包括以后 `make env`。不然后台表现为"跑到一半莫名失败"，而不是"连不上"。
 
+### D-6 必须装 C 编译器，否则 vLLM 根本起不来
+
+首次单条生成直接失败，报错链是 vLLM → EngineCore → `torch.compile`：
+
+```
+torch._inductor.exc.InductorError: RuntimeError: Failed to find C compiler.
+Please specify via CC environment variable or set triton.knobs.build.impl.
+```
+
+vLLM 0.34 默认 `compilation_config.mode = VLLM_COMPILE`（inductor 后端），inductor 生成的 C++ 代码要本机编译器。而 Ubuntu 26.04 WSL 镜像里 **一个 C 编译器都没有**（`gcc`/`cc`/`clang`/`make` 全部缺失，只有 `ld`）。
+
+修复：
+1. `archive.ubuntu.com` / `security.ubuntu.com` 在本机 403 → 把 `/etc/apt/sources.list.d/ubuntu.sources` 的 URI 换成 `mirrors.aliyun.com`（原文件备份为 `.bak`）。
+2. `apt-get install build-essential` → gcc/g++ 15.2.0、make 4.4.1。
+
+注意两个次生影响：
+- 首次启动多花 **11.7 s** 做 torch.compile（缓存落在 `~/.cache/vllm/torch_compile_cache/`，二次加载复用）。
+- 编译器换了（gcc 15）可能让 inductor 产物不同 → 若以后重装工具链，必须视为"环境变更"，不许与旧 run 混比（同 AGENT.md A.3 的精神）。
+
+### D-7 峰值显存只能取 nvidia-smi，不能取 torch 计数
+
+vLLM V1 把引擎放在独立 `EngineCore` 进程，主进程里 `torch.cuda.memory_allocated()` 恒为 **0.0 MiB**。第一次跑出来的 facts 里这个字段是 0，不是测量失败，是架构决定的。所有显存结论一律用 `nvidia-smi`（与 D-4 同一条口径）。
+
 ## 落地证据
 
-- 脚本：`scripts/s0_bootstrap.sh`（幂等，逐步硬门禁）
+- 脚本：`scripts/s0_bootstrap.sh`（幂等，逐步硬门禁；已含 STEP 2b 编译器检查）
+- 单条生成：`scripts/s0_single_generation.py`，产物 `artifacts/logs/s0_gen_20261208-113740/`（gitignore）
 - 原始输出：`artifacts/logs/s0_20261208-103801/facts.json`（gitignore，不随仓库走，关键值已回填 `PLAN.md` §3）
-- 版本锁定：Python 3.12.16 / uv 0.13.10 / vLLM 0.34.0 / torch 2.14.0+cu130 / CUDA runtime 13.0 / driver 621.24
+- 版本锁定：Python 3.12.16 / uv 0.13.10 / vLLM 0.34.0 / torch 2.14.0+cu130 / CUDA runtime 13.0 / driver 621.24 / gcc 15.2.0
+
+### 单条生成实测（2026-12-08，`max_model_len=2048`, `util=0.85`, `max_num_seqs=32`）
+
+| 项 | 值 |
+|---|---|
+| 启动到可用 | 40.1 s（其中 torch.compile 11.7 s，权重加载 7.4 s） |
+| attention 后端 | `FLASH_ATTN`（候选 `[FLASH_ATTN, FLASHINFER, TRITON_ATTN, FLEX_ATTENTION]` 中选第一个可用的） |
+| 设备空闲（启动时） | 22.68 / 24.0 GiB |
+| 权重占用 | 15.27–15.32 GiB |
+| 峰值激活 | 1.27 GiB |
+| CUDAGraph | 0.13 GiB |
+| KV 池 | 3.81 GiB = **26,624 token**（416 blocks × 64）；2048 上下文下并发上限 13.00x |
+| 峰值显存（nvidia-smi） | 加载后 23,121 MiB → 生成后 23,414 MiB / 24,576 |
+| 单条延迟 | 短 11 tok → 64 tok 用 1.40 s；长 384 tok → 64 tok 用 1.49 s |
 
 > 版本一旦变了就是新的实验组（AGENT.md A.3），不许与旧 run 混比。
