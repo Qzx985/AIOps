@@ -46,7 +46,12 @@
 ## D. Git
 
 - 仓库根 = `D:\AIOps`，`main` 只收过门禁的代码。
+- **分支即阶段**：每个阶段在自己的分支上开发（`s0`、`s1`…），门禁通过时
+  `git merge --ff-only <阶段分支>` 合入 `main`，再打对应 tag（`g0`…`g8`）。
+  未过门禁的提交**不许直接落在 main 上**——main 必须始终等同于"最后一个已过门禁的状态"。
+  只有纯文档补充（ADR、阶段报告）可以随门禁一起合入。
 - tag：`g0`…`g8` 门禁、`freeze` 冻结、`run/<run_id>` 指向该 run 的 manifest 提交（预注册的物证）。
+  tag 指向**门禁提交本身**；之后补的文档提交在它之后，tag 不移动。
 - `artifacts/`、`*.db`、nsys 报告全部忽略；`results/<run_id>/` 只提交 `summary.json`、`known_gaps.json`、`manifest.sha256`。
 - commit 前缀 `feat:` / `fix:` / `exp:` / `docs:` / `chore:`，`exp:` 必须带 `run_id` 与 `seed`。
 - 不改写已推送的实验记录（禁 `--amend` 已推送提交、禁 `push --force`）。
