@@ -180,6 +180,49 @@ vLLM 0.34 里（`vllm/engine/arg_utils.py` 3228–3238）：
 4. **KV 池同一预算下会漂移**：预算 4096 两次跑分别得到 27,136 与 32,256（差 16%）。这是 extensible KV cache 按"预热+cudagraph 后实测空闲显存"定容的结果，桌面占用一变它就变。**S3 之前必须用显式 `--kv-cache-memory` 钉死**，否则"批上限"本身成了观测量。
 5. 长输入不会顶爆：1114 token 单条在任何预算下都正常，prefill 254–256 ms，峰值显存与短输入几乎相同（23.4 vs 23.5 GiB）。chunked prefill 关闭在这个长度上没有显存问题。
 
+### D-12 GPU 事件对齐：nsys 从 NVIDIA 仓库装，窗口用 Profiler API 卡
+
+**装法**：Ubuntu multiverse 只有 `nsight-systems 2023.4`，那个版本认不了 CUDA 13（本机 runtime 13.0）。改用 NVIDIA 的 WSL 仓库：
+
+```
+https://developer.download.nvidia.com/compute/cuda/repos/wsl-ubuntu/x86_64/
+  nsight-systems-2026.1.3_2026.1.3.425-1_amd64.deb   (421 MB, 13 MB/s, 32 s)
+```
+
+**为什么不直接 profile 服务**：`cudaProfilerStart/Stop` 必须在被采集的进程内调用，服务是另一个进程，客户端调不到。所以用离线 `LLM`（配置从 `conf/service/default.yaml` 读，引擎与服务的完全一致）跑两条 case：
+
+| case | max_tokens | 目的 |
+|---|---|---|
+| `prefill_only` | 1 | 窗口内只有 prefill，直接对 prefill 段 |
+| `decode64` | 64 | 窗口内 prefill + 64 步 decode，对合计 |
+
+服务路径本身的计时一致性另由 `s0_verify_service.py` 的双路（我方 vs `RequestStateStats`）验证，两者互补，不互相替代。
+
+**必须加 `--cuda-graph-trace=node`**：vLLM 的 decode 走 CUDA graph，不加这个只有一次 "graph launch" 记录，拿不到 kernel 级时间线。
+
+**结果（2026-12-08，两次独立运行）**
+
+| case | 我方窗口 | 引擎窗口 | **GPU span** | Δ vs 我方 | Δ vs 引擎 | 内核数 | GPU 忙占比 |
+|---|---|---|---|---|---|---|---|
+| prefill_only | 66.06 ms | 63.96 ms | **62.65 ms** | **−3.42 ms** | −1.32 ms | 418 | 95.9% |
+| decode64 | 1583.98 ms | 1581.60 ms | **1580.44 ms** | **−3.54 ms** | −1.16 ms | 30,974 | 98.2% |
+
+第一次手工解析的结果是 −3.08 / −3.16 ms，与上表同量级，结论稳定。**最大偏差 3.54 ms < 5 ms，G0 的 GPU 事件口径达成。**
+
+两段差额可解释且方向一致：
+
+```
+我方窗口 - GPU span ≈ 3.5 ms   CPU 提交 + 结果回传 + 一次 sync
+引擎窗口 - GPU span ≈ 1.2 ms   引擎内部调度到首个 kernel 真正开跑
+```
+
+**踩的两个坑**（都在 `scripts/s0_gpu_align.py` 里注释了）：
+
+1. `nsys stats --format csv` 会先把 `Generating SQLite file ...` 这类进度行打到 stdout，`csv.DictReader` 会把它当表头——第一版 100% 解析失败。改读 sqlite。
+2. `nsys export -o <prefix>` 的落盘命名不统一：有时写 `<prefix>.sqlite`，有时写无扩展名的 `<prefix>`；而且同名 0 字节 db 不会被覆盖，导致后续 `stats` 静默复用空库。处理方式：先探测哪个候选文件真有 `CUPTI_ACTIVITY_KIND_KERNEL`，没有就删掉 0 字节残留再让 `stats` 重新生成。
+
+**口径说明（写报告时要带上）**：nsys 的 node 级 graph 追踪本身有开销，所以 decode64 的绝对时长（1.58 s）比不做追踪时（约 1.54 s）略长。但三个量在同一 run 内测出，偏差结论不受影响。
+
 ## 落地证据
 
 - 脚本：`scripts/s0_bootstrap.sh`（幂等，逐步硬门禁；已含 STEP 2b 编译器检查）

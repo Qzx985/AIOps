@@ -103,7 +103,7 @@
 - [x] 单条 prompt 生成通过，记录峰值显存与 KV cache size（短 11 tok / 长 384 tok 两条均出 64 token；KV 26,624、峰值 23,414 MiB、后端 FLASH_ATTN）
 - [x] FastAPI + SSE 流式接口跑通（`/healthz` `/info` `/generate`；request_id 原样回传；delta 拼回文本与 output_tokens 一致）
 - [x] 五段计时打点（`perf_counter_ns`）（`src/p1/metrics/timing.py` 为唯一定义处，服务端落 JSONL）
-- [ ] CUDA event / NVTX 打点，与五段计时对齐验证（偏差 < 5 ms）（**CPU 双路已完成：prefill Δ≈1.6 ms、ttft Δ≈0.8 ms；GPU 事件侧 nsys 未装，待办**）
+- [x] CUDA event / NVTX 打点，与五段计时对齐验证（偏差 < 5 ms）（nsys 2026.1.3 + Profiler API 卡窗口：`prefill_only` −3.42 ms、`decode64` −3.54 ms，均 < 5 ms）
 - [x] tokenize 耗时单独打点（服务内自己 tokenize 再把 ids 交引擎，CPU 时间完整归我方；实测 11/201/16 token → 0.198 / 0.618 / 0.225 ms，独立成列不入 prefill）
 - [ ] 预实验标定三档到达率
 - [ ] 回填 §3，写 `conf/service/default.yaml` 与 `conf/slo.yaml` 并 commit
@@ -237,6 +237,7 @@ D:\AIOps\
 | 12-08 | S0 | 清单 4 完成：单条生成跑通（短 11 tok、长 384 tok，各出 64 token，greedy）。加载 40.1 s（含 torch.compile 11.7 s）；KV 26,624 token / 3.81 GiB；峰值 23,414 MiB；后端 **FLASH_ATTN**（证实 FlashInfer 缺失无影响）。补装 gcc 15.2：`torch.compile` 缺 C 编译器导致首次失败（ADR 0001 D-6）。`AGENT.md` A.4 按实测改为 144 KiB/token + 约束式 | G0 未过（待五段计时 + CUDA event 对齐） | — | S0 第 5 步：FastAPI + SSE 流式接口 |
 | 12-08 | S0 | 清单 5–6、8 完成：`/healthz` `/info` `/generate`(SSE) 跑通，三条用例 PASS；五段打点落 JSONL，第二路取 vLLM `RequestStateStats`；双路对齐 prefill Δ≈1.6 ms、ttft Δ≈0.8 ms、逐点差 <1 ms；tokenize 单列 0.198–0.618 ms。**关掉缓存开关后 KV 池 26,624→32,256**，`max_num_seqs` 改 15。踩坑：engine `arrival_time` 是 wall clock，与其他 monotonic 时间戳混算得 -1.79e12 ms（ADR 0001 D-8） | G0 未过（差分项：GPU 事件侧） | — | S0 第 7 步：GPU 事件对齐（nsys 或退化为 cuda.Event 上界 + known_gaps） |
 | 12-08 | S0 | token 预算扫描（2048/4096/8192/16384）：2048 下 15×200 被拆成 1+10+4，4096 起同 step 可进 14（落单的 1 是客户端逐条提交）。定 `max_num_batched_tokens=16384`：让约束回到 KV 20,992 与 seqs 15，而非调度预算假象。长输入 1114 tok 各档均 OK（prefill 255 ms）。**KV 池同预算两次差 16%（27,136 vs 32,256）→ S3 前必须用 `--kv-cache-memory` 钉死**。服务在新配置下复验 PASS | G0 未过 | — | S0 第 7 步：GPU 事件对齐 |
+| 12-08 | S0 | 清单 7 完成：装 nsys 2026.1.3（NVIDIA wsl 仓库，Ubuntu 源只有认不了 CUDA 13 的 2023.4）；Profiler API 卡窗口 + `--cuda-graph-trace=node`；GPU span 62.65 / 1580.44 ms，与我方差 **−3.42 / −3.54 ms**，与引擎差 −1.32 / −1.16 ms，两次独立运行一致 → **G0 的 <5 ms 口径达成**（ADR D-12） | **G0 差两项**：三档到达率标定、`conf/slo.yaml` | — | S0 第 9 步：最小 open-loop 发送器 + 三档到达率标定 |
 
 > 每次收工追加一行。跨会话接手时，只看本表最后一行 + §5 未勾选的项。
 
