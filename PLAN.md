@@ -220,7 +220,7 @@ D:\AIOps\
 ├── scripts/        # inject_fault, replay, report_figs
 ├── artifacts/      # 忽略
 ├── results/<run_id>/
-└── docs/           # ADR、报告
+└── docs/           # ADR、阶段报告（reports/S0-stage-report.md …）
 ```
 
 `make env / serve / run / replay / accept / inject / diag / eval / report / clean`
