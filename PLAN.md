@@ -5,7 +5,7 @@
 > 已完成阶段的报告见 `docs/reports/S0-stage-report.md`、`docs/reports/S1-stage-report.md`、`docs/reports/S2-stage-report.md`。
 > S2 的详细交接单 `docs/handoff/S2-handoff.md` 保留作流程物证（其 §5 的 gather 方案已被证伪，见 S2 报告 §4.1）。
 
-**当前状态**：`S3 主体完成（G3 通过，差 GPU 时间线 + 阶段报告）` ｜ 最近更新 2026-12-09 ｜ **G2 已通过**（tag `g2`）
+**当前状态**：`S3 完成（G3 通过，tag g3；阶段报告见 docs/reports/S3-stage-report.md）` ｜ 最近更新 2026-12-09 ｜ **G2 已通过**（tag `g2`）
 
 ---
 
@@ -138,7 +138,9 @@
 - [x] 到达率–P95 TTFT 曲线（长短分开）：`results/s3_curves.html`
 - [x] 吞吐 / 每秒输出 token / 峰值显存图（`nvidia-smi --loop-ms=200` 旁路采样，不进指标口径）
 - [x] 转折点定位：拐点在 **3.0–3.4** 之间（3.4 是补测档、非平稳，只作定性）
-- [ ] 批次记录与 **GPU 时间线**对齐（nsys 未做，见 S3 报告 known_gaps）
+- [x] 批次记录与 GPU 时间线对齐：`scripts/s3_gpu_step_align.py` → `results/s3_gpu_align.json`
+      （离线单进程 + NVTX：批窗口 99.2% 被 GPU kernel 覆盖、起跑滞后 1.1–1.4 ms、1–5 批引擎与 GPU 时长差 ≤1.0 ms。
+      服务路径的 EngineCore 子进程采不到，链条靠 S2 的 step↔ledger 补齐，见报告 known_gaps）
 - [x] 批内 token 离散度与等待时间表：`results/s3_table.csv`
 
 ### S4 故障与规则
@@ -300,7 +302,8 @@ D:\AIOps\
 | 12-09 | S2 | 第 3 项完成 + 到达率重标（自检 50/50）。**重标结果**：在飞并发峰值 15、均值 13.7 时按「首提交→末完成」窗口算吞吐——cal-6=5.4 rps、cal-14=5.88 rps、smoke3=3.45 rps（到达受限），**真实容量 ≈ 5.5–5.9 rps**，不是此前估的 9.4；D-13 的 high=4.0 rps 仍在容量以内，三档需整体上移到 2/5/7 量级。**token 预算在本架构里不成为约束**：短档批内 token 最大 1,414、长档 11,524，预算 16,384 从未触及，跳过/老化/强制单发全为 0——因为批大小受「同时释放的槽数」限制（观测最大 10 条，达不到 max_num_seqs=15），不是受 token 预算限制。12 rps 下两版几乎重合：fcfs p95 18,568 ms / budget 19,068 ms，边界 111/111 与 96/96 PASS、极差全 0.000 ms。**另查出**：`batch_id` 随 SSE done 事件回传，still_queued 的请求收不到 done，库里的批就成了「无请求指向的空批」——边界脚本已能区分「判不了」与「不一致」 | G2 未过（两版不可区分） | — | 定 S3 的到达率与 max_wait 组合 |
 | 12-09 | S2 | **G2 通过**。收尾时 `make accept` 卡在 G1-2（client_lag P99 5.347 ms>5）。第一次归因为 sleep 过冲、把自旋 10→20 ms，实测反而 15.887 ms，假设证伪。真因：`sent_ns` 记在 `_one()` 协程内部，测到的是「任务被事件循环调起」的延迟，不是发车延迟；自旋越久积压越多，所以加宽窗口帮倒忙。把记点移到 `create_task` 之前（自旋退回 10 ms）后 P99 **0.035 ms**。同时补出 `arrival_lag`（PLAN §7 原式 arrived−planned）：p99 **11.37 ms**，差额是每请求新建 TCP 连接+accept——只报 0.035 会把开环精度说好 10 倍，故两者并列报（ADR 0003）。验收 run `s2-smoke6-fcfs-w50-s101`：accept **10/10**、边界 182/182、极差全 0.000 ms、make test 72/72、组批器自检 50/50 | **G2 通过** | `g2` | S3：定到达率三档与 max_wait 档位 |
 | 12-09 | S3 | **定档 + 杠杆落地（未跑 GPU）**。接手先复验：make test 72/72、组批器 50/50、accept 10/10。**查出交接单 §6 方案 B 有两处错**：①`app.py` 里 `token_budget` 直接取引擎 `max_num_batched_tokens`，所以"降预算"实际是改引擎配置（=新实验组）；②降引擎闸门会同时约束 fcfs——8 条长请求 8,800 token 被拆成两个 step，G2 边界当场失效。改为**服务层解耦**（`policy_config.token_budget`，引擎仍 16,384 当安全上限，断言 ≤ 上限）。另加 `batch_target`（等够 N 个空槽才发车，N=1 保持 S2 语义）。四件事定档：三档先 2/5/7 跑 pilot 再按实测容量重标、A+B 组合（target=8 + budget=2048）、单 run 内 block bootstrap、90 s + `ceil(15/λ)`。自检 **61/61**（新增 11 项）、make test 72/72 | G3 未过（pilot 未跑） | — | pilot 3 组：确认两版分开 + 实测两版容量 |
-| 12-09 | S3 | **pilot 10 组 + 12 组主实验 + G3 通过**。①**容量探针抓出我的实现缺陷**：v1 是"先等 8 个空槽再装箱"，budget 装 2.43 条也等 8 个槽，每轮白等 5.6 个 → 两版容量都塌到 2.92 rps、延迟相同（差 5%）。改成"等本批实际用到的槽数"后 budget 并发 8.4→12.9、容量 2.92→**3.50**，fcfs 对照臂几乎不变（2.92→2.97）。②**定档**：mid=min(0.8×cap_budget, 0.9×cap_fcfs)=2.67（两条规则在容量只差 18% 时打架，取 min 并记录）；high 改为"fcfs 仍平稳的最大到达率"，二分得 **3.0**（3.2 的 rho 0.323、3.4 的 0.324 越线被排除）。③**12 组跑完**（1.2/2.67/3.0，mixed|short × fcfs|budget，seed 101，90 s），14 次 accept 10/10 + 边界 PASS，全部 100% success 零丢弃。④**G3 PASS**：3.0 rps / mixed / short，fcfs p95 **2,204** [1,937,2,324] vs budget **1,768** [1,462,1,896]，差 **+24.7%**、CI 不重叠、两版 rho 0.091/0.120 平稳。机制：fcfs 偶发大批（批内 token p95 2,424 > 预算 2,048）→ prefill p95 670 ms vs budget 425 ms → 尾部差一倍。⑤补测 3.4 两臂把曲线右端补上（fcfs 6,052 vs budget 2,055），但同配置同 seed 两次运行平稳性结论相反（0.324 vs 0.104），**预注册排除、只作定性**。⑥三条已知弱点：12 组都没饱和（吞吐=到达率）、`batch_target` 基本没咬住（批 1.06–1.41）、pilot 与正式跑 p95 差 57% 说明 run 间方差大 | **G3 通过** | 待打 `g3` | 补 GPU 时间线对齐 → S3 阶段报告 → 合 main 打 tag |
+| 12-09 | S3 | **pilot 10 组 + 12 组主实验 + G3 通过**。①**容量探针抓出我的实现缺陷**：v1 是"先等 8 个空槽再装箱"，budget 装 2.43 条也等 8 个槽，每轮白等 5.6 个 → 两版容量都塌到 2.92 rps、延迟相同（差 5%）。改成"等本批实际用到的槽数"后 budget 并发 8.4→12.9、容量 2.92→**3.50**，fcfs 对照臂几乎不变（2.92→2.97）。②**定档**：mid=min(0.8×cap_budget, 0.9×cap_fcfs)=2.67（两条规则在容量只差 18% 时打架，取 min 并记录）；high 改为"fcfs 仍平稳的最大到达率"，二分得 **3.0**（3.2 的 rho 0.323、3.4 的 0.324 越线被排除）。③**12 组跑完**（1.2/2.67/3.0，mixed|short × fcfs|budget，seed 101，90 s），14 次 accept 10/10 + 边界 PASS，全部 100% success 零丢弃。④**G3 PASS**：3.0 rps / mixed / short，fcfs p95 **2,204** [1,937,2,324] vs budget **1,768** [1,462,1,896]，差 **+24.7%**、CI 不重叠、两版 rho 0.091/0.120 平稳。机制：fcfs 偶发大批（批内 token p95 2,424 > 预算 2,048）→ prefill p95 670 ms vs budget 425 ms → 尾部差一倍。⑤补测 3.4 两臂把曲线右端补上（fcfs 6,052 vs budget 2,055），但同配置同 seed 两次运行平稳性结论相反（0.324 vs 0.104），**预注册排除、只作定性**。⑥三条已知弱点：12 组都没饱和（吞吐=到达率）、`batch_target` 基本没咬住（批 1.06–1.41）、pilot 与正式跑 p95 差 57% 说明 run 间方差大 | **G3 通过** | `g3` | S3 阶段报告 → S4 故障注入 |
+| 12-09 | S3 | **GPU 时间线对齐（交付物 5 的后半）**。服务路径采不到：`--cuda-trace-scope=system-wide` 在 WSL 非 root/paranoid=2 下直接 Fail；默认 `process-tree` 跟不进 vLLM spawn 出来的 EngineCore（报告里 53 条 RUNTIME、0 条 KERNEL）；`VLLM_ENABLE_V1_MULTIPROCESSING=0` 对 AsyncLLM 不生效；nsys 2026.1.3 无 `--attach-pid`。改用**离线单进程 + NVTX 区间**（`scripts/s3_gpu_step_align.py`）：6 批 × 3 条，每批窗口 99.2% 被 GPU kernel 覆盖、kernel 起跑滞后 1.1–1.4 ms、收尾滞后 0.8–1.2 ms、1–5 批引擎 step 与 GPU 窗口差 ≤1.0 ms（batch0 含首次 KV 分配，差 22.6 ms）。链条：服务 ledger==引擎 step（S2 的 1,203 批）+ 引擎 step==GPU 一次连续 prefill（本次），两段拼起来才叫"批次记录与 GPU 时间线对齐" | **G3 通过** | `g3` | S3 阶段报告 |
 
 
 

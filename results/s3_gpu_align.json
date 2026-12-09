@@ -1,0 +1,71 @@
+{
+  "source": "/mnt/d/AIOps/artifacts/gpu_timeline/s3_step_prefill.sqlite",
+  "kernels_total": 39164,
+  "n_ranges": 6,
+  "batches": [
+    {
+      "batch": 0,
+      "nvtx_span_ms": 334.68,
+      "n_kernels": 4495,
+      "gpu_span_ms": 332.413,
+      "gpu_start_lag_ms": 1.429,
+      "gpu_end_lag_ms": 0.837,
+      "engine_span_ms": 309.788,
+      "n_seqs": 3
+    },
+    {
+      "batch": 1,
+      "nvtx_span_ms": 317.782,
+      "n_kernels": 4074,
+      "gpu_span_ms": 315.505,
+      "gpu_start_lag_ms": 1.217,
+      "gpu_end_lag_ms": 1.06,
+      "engine_span_ms": 316.298,
+      "n_seqs": 3
+    },
+    {
+      "batch": 2,
+      "nvtx_span_ms": 316.87,
+      "n_kernels": 4076,
+      "gpu_span_ms": 314.702,
+      "gpu_start_lag_ms": 1.264,
+      "gpu_end_lag_ms": 0.905,
+      "engine_span_ms": 315.3,
+      "n_seqs": 3
+    },
+    {
+      "batch": 3,
+      "nvtx_span_ms": 317.857,
+      "n_kernels": 4073,
+      "gpu_span_ms": 315.731,
+      "gpu_start_lag_ms": 1.255,
+      "gpu_end_lag_ms": 0.871,
+      "engine_span_ms": 316.451,
+      "n_seqs": 3
+    },
+    {
+      "batch": 4,
+      "nvtx_span_ms": 317.457,
+      "n_kernels": 4073,
+      "gpu_span_ms": 315.346,
+      "gpu_start_lag_ms": 1.129,
+      "gpu_end_lag_ms": 0.982,
+      "engine_span_ms": 316.097,
+      "n_seqs": 3
+    },
+    {
+      "batch": 5,
+      "nvtx_span_ms": 315.879,
+      "n_kernels": 4073,
+      "gpu_span_ms": 313.502,
+      "gpu_start_lag_ms": 1.225,
+      "gpu_end_lag_ms": 1.151,
+      "engine_span_ms": 314.346,
+      "n_seqs": 3
+    }
+  ],
+  "min_gpu_over_nvtx": 0.992,
+  "max_gpu_start_lag_ms": 1.429,
+  "note": "离线单进程采集（服务路径的 EngineCore 子进程采不到，见 scripts/s3_gpu_step_align.py 头部）。链条：服务 ledger.submit == 引擎同一 step（S2 已证，1203 批 scheduled_ts 逐位相等） + 引擎同一 step == GPU 一次连续 prefill 爆发（本文件）。batch0 含首次调用的 KV 分配/首次 launch，engine-gpu 差 22.6 ms；1-5 批 <=1.0 ms。",
+  "caveat": "离线路径无 HTTP/SSE，绝对延迟不可与主矩阵比；max_tokens=8，只看批窗口与 GPU 的对应关系"
+}
