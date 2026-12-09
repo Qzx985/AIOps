@@ -1,0 +1,28 @@
+# conf/runs/s3-pilot-30-budget-s101.yaml — S3 pilot：3.0 rps 二分点，budget 臂
+
+run_id: s3-pilot-30-budget-s101
+policy: budget
+seed: 101
+
+workload:
+  prompt_mix: mixed
+  arrival_rate_rps: 3.0
+  duration_s: 90
+  max_tokens: 64
+  max_in_flight: 512
+  long_ratio: 0.5
+  discard_start_s: 5
+
+policy_config:
+  max_wait_ms: 50
+  batch_target: 8
+  token_budget: 2048
+  starvation_n: 3
+
+service_config: conf/service/pinned-kv-budget.yaml
+
+model_revision: b968826d9c46dd6066d109eabc6255188de91218
+engine: vllm 0.34.0
+
+notes: |
+  与 s3-pilot-30-fcfs-s101 配对。budget 在 3.0 应仍平稳（3.4 时 rho=-0.04）。

@@ -1,0 +1,30 @@
+# conf/runs/s3-pilot-30-fcfs-s101.yaml — S3 pilot：3.0 rps 二分点，fcfs 臂
+#
+# 用途：找"fcfs 仍平稳（|rho| < 0.3）的最大到达率"（conf/g3.yaml::high_rule）。
+# 3.4 上 fcfs 的 rho = 0.324（临界区涨落），2.67 上是 0.24（平稳）——在两者之间二分。
+# 本 run 与 s3-pilot-30-budget-s101 配对，只看：fcfs 是否平稳、两版差多少。
+
+run_id: s3-pilot-30-fcfs-s101
+policy: fcfs
+seed: 101
+
+workload:
+  prompt_mix: mixed
+  arrival_rate_rps: 3.0
+  duration_s: 90
+  max_tokens: 64
+  max_in_flight: 512
+  long_ratio: 0.5
+  discard_start_s: 5        # ceil(15/3.0) = 5
+
+policy_config:
+  max_wait_ms: 50
+  batch_target: 8
+
+service_config: conf/service/pinned-kv.yaml
+
+model_revision: b968826d9c46dd6066d109eabc6255188de91218
+engine: vllm 0.34.0
+
+notes: |
+  二分点 3.0：判 fcfs 的 rho 是否回到 0.3 以下。若平稳且两版差 >20%，high 就定这里。

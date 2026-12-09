@@ -1,0 +1,28 @@
+# conf/runs/s3-pilot-32-fcfs-s101.yaml — S3 pilot：3.2 rps 二分点，fcfs 臂
+#
+# 若 3.0 仍平稳且差值不够，再看 3.2；3.2 也平稳就取 3.2（规则是"取仍平稳的最大值"）。
+
+run_id: s3-pilot-32-fcfs-s101
+policy: fcfs
+seed: 101
+
+workload:
+  prompt_mix: mixed
+  arrival_rate_rps: 3.2
+  duration_s: 90
+  max_tokens: 64
+  max_in_flight: 512
+  long_ratio: 0.5
+  discard_start_s: 5        # ceil(15/3.2) = 5
+
+policy_config:
+  max_wait_ms: 50
+  batch_target: 8
+
+service_config: conf/service/pinned-kv.yaml
+
+model_revision: b968826d9c46dd6066d109eabc6255188de91218
+engine: vllm 0.34.0
+
+notes: |
+  二分点 3.2：判 fcfs 的 rho。3.2 平稳就取 3.2，否则退回 3.0。
