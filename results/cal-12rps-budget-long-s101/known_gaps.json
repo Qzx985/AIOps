@@ -1,0 +1,7 @@
+[
+  "服务与负载器同机运行，未绑核（PLAN §10 风险；S1 未处理，会影响 client_lag 与吞吐）",
+  "policy=budget：38 个批次，批大小 1–10（均值 3.55），填充率 0.2368（均值 / max_num_seqs=15）；本阶段无 max_wait 定时器与 token 预算装箱，批大小由到达率决定",
+  "单 seed、单次运行：本 run 不用于统计推断",
+  "稳态窗口丢弃前 2s（34 条，ttft p95 11346.654 ms）；丢弃段仍保留在 requests 表，统计见 summary.window.dropped",
+  "本次非 success 计数：{'still_queued': 142}（分母仍为提交数，未剔除）"
+]

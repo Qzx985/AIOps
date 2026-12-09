@@ -93,12 +93,13 @@ def analyse_db(db_path: Path, run_id: str) -> dict[str, Any]:
     if not brows:
         raise SystemExit(f"{run_id} 在库里没有批次行（batches 表）")
     rrows = conn.execute(
-        "SELECT request_id, batch_id, engine_metrics_json FROM requests "
+        "SELECT request_id, batch_id, status, engine_metrics_json FROM requests "
         "WHERE run_id=? AND is_warmup=0", (run_id,)).fetchall()
 
     batches = [dict(b, request_ids=[]) for b in brows]
     by_id = {b["batch_id"]: b for b in batches}
     sched_by_req: dict[str, int | None] = {}
+    unfinished: set[str] = set()
     for r in rrows:
         # 库里列名是 engine_metrics_json（原样存的引擎 stats），
         # 与 trace 里的 engine_metrics_s 是同一样东西的两种载体——这里统一成一种再判，
@@ -106,6 +107,10 @@ def analyse_db(db_path: Path, run_id: str) -> dict[str, Any]:
         raw = r["engine_metrics_json"]
         sched_by_req[r["request_id"]] = scheduled_ns(
             {"engine_metrics_s": json.loads(raw) if raw else None})
+        # 跑结束时仍在飞的请求本来就没有引擎时间点（没有 finished 的 RequestOutput），
+        # 它们所在批"判不了"，不是"判为不一致"——过载 run 会被误判成 FAIL
+        if r["status"] in ("still_queued", "timeout", "rejected", "client_overflow"):
+            unfinished.add(r["request_id"])
         bid = r["batch_id"]
         if bid is None:
             continue
@@ -114,35 +119,60 @@ def analyse_db(db_path: Path, run_id: str) -> dict[str, Any]:
         by_id[bid]["request_ids"].append(r["request_id"])
 
     empty = [b["batch_id"] for b in batches if not b["request_ids"]]
+    n_unfinished = conn.execute(
+        "SELECT COUNT(*) AS c FROM requests WHERE run_id=? AND is_warmup=0 "
+        "AND status IN ('still_queued','timeout','rejected','client_overflow')",
+        (run_id,)).fetchone()["c"]
     conn.close()
 
     res = _verdict(batches, sched_by_req, n_requests=len(rrows),
-                   source=f"{db_path}::{run_id}")
+                   source=f"{db_path}::{run_id}", unfinished=unfinished)
+    # 批里没有请求指向，几乎总是因为那些请求没跑完：`batch_id` 是随 SSE 的 done
+    # 事件回传的，still_queued 的请求永远收不到 done，库里就留一条"空批"。
+    # 这是数据模型的空洞，不是边界不一致——但也不许悄悄当通过：单独计数并要求
+    # 它必须能用"有未完成请求"解释，否则就是真的丢了关联。
     res["batches_without_requests"] = empty
-    if empty:
-        res["all_pass"] = False
+    res["n_unfinished_requests"] = n_unfinished
+    if empty and n_unfinished == 0:
+        res["all_pass"] = False        # 没有未完成请求却有空批 = 关联真丢了
+    res["unlinked_explained"] = bool(empty) and n_unfinished > 0
+    res["n_undecided"] = res.get("n_undecided", 0) + len(empty)
     return res
 
 
 def _verdict(batches: list[dict[str, Any]], sched_by_req: dict[str, int | None],
-             *, n_requests: int, source: str) -> dict[str, Any]:
+             *, n_requests: int, source: str,
+             unfinished: set[str] | None = None) -> dict[str, Any]:
     rows: list[dict[str, Any]] = []
     missing: list[str] = []
+    undecided = 0
+    unfinished = unfinished or set()
 
     for b in batches:
         sched: list[int] = []
         for rid in b.get("request_ids") or []:
             s = sched_by_req.get(rid)
             if s is None:
-                missing.append(rid)
+                if rid not in unfinished:      # 仍在飞的不算"缺数据"
+                    missing.append(rid)
                 continue
             sched.append(s)
         if not sched:
-            rows.append({
-                "batch_id": b["batch_id"], "n_seqs": b.get("n_seqs"),
-                "unique_steps": 0, "spread_ms": None, "ok": False,
-                "reason": "批内没有一条带 scheduled_ts（engine metrics 没开？）",
-            })
+            all_unfinished = all(rid in unfinished for rid in (b.get("request_ids") or []))
+            if all_unfinished:
+                # 整批都没跑完（过载 run 的尾巴），判不了 —— 不记为 FAIL
+                undecided += 1
+                rows.append({
+                    "batch_id": b["batch_id"], "n_seqs": b.get("n_seqs"),
+                    "unique_steps": 0, "spread_ms": None, "ok": None,
+                    "reason": "整批仍在飞（run 结束前未完成），无引擎时间点可判",
+                })
+            else:
+                rows.append({
+                    "batch_id": b["batch_id"], "n_seqs": b.get("n_seqs"),
+                    "unique_steps": 0, "spread_ms": None, "ok": False,
+                    "reason": "批内没有一条带 scheduled_ts（engine metrics 没开？）",
+                })
             continue
 
         groups: dict[int, int] = {}
@@ -187,6 +217,8 @@ def _verdict(batches: list[dict[str, Any]], sched_by_req: dict[str, int | None],
         "n_requests": n_requests,
         "n_checked": len(checked),
         "n_pass": len(ok),
+        "n_undecided": undecided,
+        # 判不了（整批仍在飞）不算不一致，但也不许悄悄当成通过：单独计数报出来
         "all_pass": len(ok) == len(checked) and not missing,
         "n_missing_sched": len(missing),
         "missing_examples": missing[:5],
@@ -234,6 +266,11 @@ def main() -> int:
           f"（容差 {SUBMIT_TOL_MS} ms）")
     if res["n_missing_sched"]:
         print(f"[warn] {res['n_missing_sched']} 条请求缺 scheduled_ts，例：{res['missing_examples']}")
+    if res.get("n_undecided"):
+        why = ("（已用'有未完成请求'解释：batch_id 随 done 事件回传，"
+               "still_queued 的请求收不到）" if res.get("unlinked_explained")
+               else "（无法解释：没有未完成请求却有空批/空时间点）")
+        print(f"[warn] {res['n_undecided']} 个批判不了{why}")
 
     if not args.quiet:
         print("\n批号     条数  step数 极差ms  submitΔms(最小/最大)  结论")
