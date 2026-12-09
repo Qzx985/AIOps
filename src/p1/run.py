@@ -648,6 +648,8 @@ def run_once(man: Manifest, *, db_path: Path, skip_guard: bool = False,
                 "kv_cache_memory_bytes": cfg.kv_cache_memory_bytes,
                 "policy": cfg.policy,
                 "max_wait_ms": man.max_wait_ms,
+                # 测量仪器的设置要和数据一起留档：换了自旋窗口，client_lag 就不可比了
+                "loadgen": {"spin_us": loop.spin_us, "max_in_flight": man.max_in_flight},
                 "starvation_n": man.starvation_n if man.policy == "budget" else None,
                 "engine": info.get("engine"),
                 "host": cfg.host, "port": cfg.port,

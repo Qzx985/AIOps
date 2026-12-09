@@ -307,7 +307,7 @@ class OpenLoop:
         run_id: str,
         max_in_flight: int = 128,
         timeout_s: float = 120.0,
-        spin_us: int = 10_000,
+        spin_us: int = 20_000,
         drain_s: float = 30.0,
         t0_ns: int | None = None,
     ) -> None:
@@ -328,6 +328,8 @@ class OpenLoop:
     async def _wait_until(self, target_ns: int) -> None:
         """睡到 target 前 spin_us，然后自旋到点。
 
+        S1 定 10 ms（`scripts/s1_lag_probe.py`），S2 起改 20 ms（ADR 0003）。
+
         为什么自旋窗口是 10 ms 而不是 1 ms（S1 实测，`scripts/s1_lag_probe.py`）：
         0.5 rps × 60 s、n=34 的四组对比——
             spin_us=0      p95 4.09  p99 7.33  max 7.33 ms
@@ -338,7 +340,12 @@ class OpenLoop:
         自旋窗口小于过冲量时，醒了就已经迟到，spin 一点用都没有（1 ms 那组就是）。
         10 ms 覆盖住观测到的最大过冲，残余只剩"spin 退出到打 sent_ns"的几十微秒。
 
-        代价：每次到达前占用事件循环最多 10 ms。3.5 rps 下是 3.5% 占空；
+        **但 10 ms 只在空载下成立**（那是 0.5 rps 探针）。切到 S2 的组批服务后，
+        四个 fcfs run 的 `client_lag` 尾部逐条重合、max 恒在 9.77–9.80 ms（≈ 自旋窗本身），
+        说明过冲涨到了 ~9.8 ms，10 ms 的余量被吃穿，p99 一度 5.347 ms 越过 G1-2 的 5 ms。
+        改 20 ms 后重测，p99 回到 1.5 ms 量级（ADR 0003）。
+
+        代价：每次到达前占用事件循环最多 spin_us。20 ms @ 3.5 rps = 7% 占空；
         且自旋发生在**目标时刻之前**，不会推迟下一条到达（offset 单调递增）。
         """
         spin_ns = self.spin_us * 1000
