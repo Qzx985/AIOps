@@ -55,7 +55,7 @@ MANIFEST_KEYS = {
 # 策略参数（S2）：与 policy 一起预注册，跑完不许改。
 # max_wait 决定"等待"与"填充"的权衡，放在服务配置里会让它躲过 manifest 哈希，
 # 所以必须写在这里，由 run.py 通过 --max-wait-ms 显式传给服务进程。
-POLICY_KEYS = {"max_wait_ms"}
+POLICY_KEYS = {"max_wait_ms", "starvation_n"}
 WORKLOAD_KEYS = {
     "prompt_mix", "arrival_rate_rps", "duration_s", "max_tokens",
     "max_in_flight", "long_ratio", "discard_start_s",
@@ -76,6 +76,8 @@ class Manifest:
     discard_start_s: float
     max_wait_ms: float
     max_wait_specified: bool
+    starvation_n: int
+    starvation_n_specified: bool
     service_config: str
     model_revision: str
     engine: str
@@ -122,6 +124,8 @@ class Manifest:
             discard_start_s=float(wl.get("discard_start_s", 0.0)),
             max_wait_ms=float(pc.get("max_wait_ms", 0.0)),
             max_wait_specified=("max_wait_ms" in pc),
+            starvation_n=int(pc.get("starvation_n", 3)),
+            starvation_n_specified=("starvation_n" in pc),
             service_config=str(raw.get("service_config", "conf/service/default.yaml")),
             model_revision=str(raw.get("model_revision", "")),
             engine=str(raw.get("engine", "")),
@@ -165,6 +169,9 @@ def check_env(man: Manifest) -> dict[str, Any]:
         # 而它直接决定等待与填充的权衡（B.10 预注册）。
         problems.append(
             f"policy={man.policy} 必须在 manifest.policy_config 里写明 max_wait_ms")
+    if man.policy == "budget" and not man.starvation_n_specified:
+        # 防饿死策略直接决定尾延迟结论（交接单 §8），必须预注册
+        problems.append("policy=budget 必须在 manifest.policy_config 里写明 starvation_n")
     # S2 起组批策略由服务配置决定：两边不一致说明标签与实物不是一回事，
     # 会让"policy=fcfs 的 run"实际跑成 passthrough，是最难发现的一类造假。
     cfg_policy = getattr(cfg, "policy", "passthrough")
@@ -201,7 +208,8 @@ def port_free(port: int) -> bool:
 
 
 def start_service(cfg_path: str, port: int, log_path: Path,
-                  max_wait_ms: float | None = None) -> subprocess.Popen:
+                  max_wait_ms: float | None = None,
+                  starvation_n: int | None = None) -> subprocess.Popen:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     fp = log_path.open("w", encoding="utf-8")
     env = {**os.environ, "PYTHONPATH": str(REPO / "src"), "PYTHONUNBUFFERED": "1"}
@@ -211,6 +219,8 @@ def start_service(cfg_path: str, port: int, log_path: Path,
         # 策略参数从 manifest 走命令行进服务，落不进服务配置文件——
         # 这样"跑之前定死"这件事由 manifest 哈希负责，不被 conf 的默认值偷偷顶掉
         cmd += ["--max-wait-ms", repr(float(max_wait_ms))]
+    if starvation_n is not None:
+        cmd += ["--starvation-n", str(int(starvation_n))]
     proc = subprocess.Popen(
         cmd,
         cwd=str(REPO), env=env, stdout=fp, stderr=subprocess.STDOUT,
@@ -584,7 +594,9 @@ def run_once(man: Manifest, *, db_path: Path, skip_guard: bool = False,
     try:
         proc = start_service(man.service_config, cfg.port, log_path,
                              max_wait_ms=(man.max_wait_ms
-                                          if man.policy != "passthrough" else None))
+                                          if man.policy != "passthrough" else None),
+                             starvation_n=(man.starvation_n
+                                           if man.policy == "budget" else None))
         print(f"[service] pid={proc.pid} 启动中，日志 {log_path}", flush=True)
         health = wait_ready(base_url, proc, log_path)
         print(f"[service] ready，startup={health.get('startup_seconds')}s", flush=True)
@@ -636,6 +648,7 @@ def run_once(man: Manifest, *, db_path: Path, skip_guard: bool = False,
                 "kv_cache_memory_bytes": cfg.kv_cache_memory_bytes,
                 "policy": cfg.policy,
                 "max_wait_ms": man.max_wait_ms,
+                "starvation_n": man.starvation_n if man.policy == "budget" else None,
                 "engine": info.get("engine"),
                 "host": cfg.host, "port": cfg.port,
             },

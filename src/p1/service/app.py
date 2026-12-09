@@ -111,13 +111,18 @@ async def lifespan(app: FastAPI):
         spawn=lambda rec, col: _run_one(app, rec, col),
         policy=cfg.policy,
         max_wait_ms=cfg.max_wait_ms,
+        # 装箱的上限取引擎单步 token 预算（第二道闸，ADR 0001 D-11）：
+        # 超过它引擎会把一批拆成两个 step，边界就没了
+        token_budget=cfg.max_num_batched_tokens,
+        starvation_n=cfg.starvation_n,
         on_batch=lambda meta: _persist_batch(app, meta),
     )
     app.state.batcher = batcher
     dispatcher = asyncio.create_task(batcher.run(), name="batcher")
     app.state.dispatcher = dispatcher
     print(f"[startup] batcher ready (policy={cfg.policy}, "
-          f"max_wait={cfg.max_wait_ms} ms)", flush=True)
+          f"max_wait={cfg.max_wait_ms} ms, token_budget={cfg.max_num_batched_tokens}, "
+          f"starvation_n={cfg.starvation_n})", flush=True)
 
     try:
         yield
@@ -247,6 +252,8 @@ def build_app(config_path: str | None = None,
         d = eng.info()
         d["policy"] = app.state.cfg.policy
         d["max_wait_ms"] = app.state.cfg.max_wait_ms
+        d["starvation_n"] = app.state.cfg.starvation_n
+        d["token_budget"] = app.state.cfg.max_num_batched_tokens
         d["kv_cache_tokens_hint"] = 26624
         d["session_dir"] = str(app.state.session_dir)
         return JSONResponse(d)
@@ -338,12 +345,15 @@ def main() -> None:
     # 经这里覆盖进 cfg。写在 manifest 里而不是服务配置里，是为了让
     # "跑之前定死"这件事落在 manifest 哈希上（B.5 / B.10）。
     ap.add_argument("--max-wait-ms", type=float, default=None)
+    ap.add_argument("--starvation-n", type=int, default=None)
     args = ap.parse_args()
 
     cfg = ServiceConfig.load(args.config)
     overrides: dict[str, Any] = {}
     if args.max_wait_ms is not None:
         overrides["max_wait_ms"] = args.max_wait_ms
+    if args.starvation_n is not None:
+        overrides["starvation_n"] = args.starvation_n
     application = build_app(args.config, overrides)
     import uvicorn
 

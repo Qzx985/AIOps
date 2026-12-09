@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Sequence
 
@@ -88,6 +89,8 @@ class BarrierBatcher:
         spawn: Callable[[Any, Any], Awaitable[None]],
         policy: str = "fcfs",
         max_wait_ms: float = 0.0,
+        token_budget: int | None = None,
+        starvation_n: int = 3,
         on_batch: Callable[[BatchMeta], Awaitable[None]] | None = None,
         log: Callable[[str], None] = print,
     ) -> None:
@@ -95,12 +98,21 @@ class BarrierBatcher:
             raise ValueError(f"未知 policy {policy!r}，只支持 {POLICIES}")
         if max_wait_ms < 0:
             raise ValueError(f"max_wait_ms 不能为负：{max_wait_ms}")
+        if policy == "budget" and not token_budget:
+            raise ValueError("policy=budget 必须给 token_budget（装箱没有预算就没有意义）")
+        if starvation_n < 1:
+            raise ValueError(f"starvation_n 必须 ≥ 1：{starvation_n}")
         self.engine = engine
         self.admit_q = admit_q
         self.max_num_seqs = max_num_seqs
         self.spawn = spawn
         self.policy = policy
         self.max_wait_ms = max_wait_ms
+        self.token_budget = token_budget
+        self.starvation_n = starvation_n
+        # 被装箱退回的请求（带"已被跳过几次"），下一个批优先试它们
+        self._pending: deque[tuple[Any, int]] = deque()
+        self._last_pack: dict[str, Any] = {}
         self.on_batch = on_batch
         self.log = log
         self._seq = 0
@@ -125,48 +137,110 @@ class BarrierBatcher:
         return max(0, self.max_num_seqs - self._inflight_n)
 
     async def _collect(self) -> list[Any]:
-        """等到有空槽 → 取第一条 → 按 `max_wait` 尽量凑满，凑不到就等到超时。
+        """等空槽 → 组候选池 → 按策略装箱，返回**本批成员**。
 
-        max_wait 的语义（预注册，跑完不许改）：
-          - 批**满了**（已用掉全部空槽）立刻闭批，不等满 max_wait；
+        候选池的来源顺序有讲究：
+          1. `_pending` 先出（上一批因装不下被退回来的，必须保持 FIFO 先到先试，
+             否则被退回来的请求会被新来的持续插队——那就是饿死）；
+          2. 再按 `max_wait` 从准入队列补到"空槽数"为止。
+
+        `max_wait` 的语义（预注册，跑完不许改）：
+          - 批**满了**（候选数用尽空槽）立刻闭批，不等满 max_wait；
           - 队列里**还有**就直接拿，不睡；
           - 队列**空了**才睡，最多睡到 deadline；期间来一条收一条。
         所以 max_wait 是"批未满时最多额外等多久"，不是"每条请求固定等多久"。
         它直接换成了延迟：`queue_wait` 会因此上一个台阶，必须如实报。
-
-        max_wait_ms=0 时退化为"有多少拿多少"（第 1 步的行为）。
         """
         while self.free_slots() <= 0:
             self._slot_free.clear()
             await self._slot_free.wait()
-        first = await self.admit_q.get()
-        batch = [first]
+        limit = self.free_slots()
+
+        cands: list[tuple[Any, int]] = []
+        while self._pending and len(cands) < limit:
+            cands.append(self._pending.popleft())
+        if not cands:
+            cands.append((await self.admit_q.get(), 0))
 
         if self.max_wait_ms <= 0:
-            while len(batch) < self.free_slots():
+            while len(cands) < limit:
                 try:
-                    batch.append(self.admit_q.get_nowait())
+                    cands.append((self.admit_q.get_nowait(), 0))
                 except asyncio.QueueEmpty:
                     break
-            return batch
+        else:
+            # 用 monotonic 而不是 perf_counter_ns：这里只做时长比较，
+            # 落库的时刻仍走 now_ns()，两套钟不混算。
+            deadline = time.monotonic() + self.max_wait_ms / 1000.0
+            while len(cands) < limit:
+                try:
+                    cands.append((self.admit_q.get_nowait(), 0))
+                    continue
+                except asyncio.QueueEmpty:
+                    pass
+                remain = deadline - time.monotonic()
+                if remain <= 0:
+                    break
+                try:
+                    cands.append((await asyncio.wait_for(self.admit_q.get(), timeout=remain), 0))
+                except asyncio.TimeoutError:
+                    break
 
-        # 用 monotonic 而不是 perf_counter_ns：这里只做时长比较，
-        # 落库的时刻仍走 now_ns()，两套钟不混算。
-        deadline = time.monotonic() + self.max_wait_ms / 1000.0
-        while len(batch) < self.free_slots():
-            try:
-                batch.append(self.admit_q.get_nowait())
+        chosen, left, info = self._pack(cands, limit)
+        # 退回队列的保持原顺序，下次仍按 FIFO 先试
+        self._pending.extend(left)
+        self._last_pack = info
+        return chosen
+
+    def _pack(self, cands: list[tuple[Any, int]], limit: int
+              ) -> tuple[list[Any], list[tuple[Any, int]], dict[str, Any]]:
+        """按策略决定本批成员。
+
+        fcfs：来者不拒，取到空槽用尽为止（不看 token）。
+        budget：在 token 预算内装箱；装不下的退回下一批。
+                装不下就退回，正是长请求被饿死的来源——所以有老化：
+                连续被跳过 `starvation_n` 次的请求**置顶**，下一批第一个装它。
+                注意是"置顶"而不是"强行塞进去"：塞进去会让批超预算，
+                引擎就会把这一批拆成两个 step，边界当场失效（G2 靠这个判）。
+        """
+        if self.policy != "budget":
+            return [r for r, _ in cands[:limit]], [], {"n_skipped": 0, "used_tokens": None}
+
+        budget = self.token_budget or 0
+        aged = [c for c in cands if c[1] >= self.starvation_n]
+        fresh = [c for c in cands if c[1] < self.starvation_n]
+        order = aged + fresh          # 老化置顶，组内仍按到达顺序
+
+        chosen: list[Any] = []
+        left: list[tuple[Any, int]] = []
+        used = 0
+        forced_solo = 0
+        for rec, skips in order:
+            tok = int(rec.prompt_tokens or 0)
+            if len(chosen) >= limit:
+                left.append((rec, skips))
                 continue
-            except asyncio.QueueEmpty:
-                pass
-            remain = deadline - time.monotonic()
-            if remain <= 0:
-                break
-            try:
-                batch.append(await asyncio.wait_for(self.admit_q.get(), timeout=remain))
-            except asyncio.TimeoutError:
-                break
-        return batch
+            if used + tok <= budget:
+                chosen.append(rec)
+                used += tok
+                continue
+            if not chosen:
+                # 单条就超预算：永远等不到能装下它的批，必须单发，
+                # 否则就是无限期饿死。记账，不许静默。
+                chosen.append(rec)
+                used += tok
+                forced_solo += 1
+                continue
+            left.append((rec, skips + 1))
+
+        return chosen, left, {
+            "n_skipped": len(left),
+            "used_tokens": used,
+            "token_budget": budget,
+            "starvation_n": self.starvation_n,
+            "n_aged_promoted": len(aged),
+            "n_forced_solo": forced_solo,
+        }
 
     # ---------------------------------------------------------------- 提交
     async def _submit_barrier(self, batch: Sequence[Any]) -> None:
@@ -224,8 +298,9 @@ class BarrierBatcher:
         tokens = [int(r.prompt_tokens or 0) for r in batch]
         waits = [max(0, formed_ns - r.enqueued_ns) if r.enqueued_ns else 0 for r in batch]
         oldest = max(range(len(batch)), key=lambda i: waits[i])
-        # 把生效的 max_wait 记进账本：不然事后无法判断"这批为什么这么小"
-        detail = {**detail, "max_wait_ms_cfg": self.max_wait_ms}
+        # 把生效的策略参数与装箱结果记进账本：不然事后无法判断"这批为什么这么小"
+        detail = {**detail, "max_wait_ms_cfg": self.max_wait_ms,
+                  "policy": self.policy, **self._last_pack}
         return BatchMeta(
             batch_id=batch_id,
             policy=self.policy,

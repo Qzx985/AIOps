@@ -36,6 +36,8 @@ class ServiceConfig:
     # 它属于"策略参数"，由 run manifest 的 policy_config 预注册后经
     # `--max-wait-ms` 传进来（不用这里的默认值做实验，默认 0 只服务于 passthrough）。
     max_wait_ms: float = 0.0
+    # S2：长请求防饿死的老化计数（连续被跳过多少批就置顶）。同样由 manifest 预注册。
+    starvation_n: int = 3
     # S2：KV 池钉死。不设时靠 gpu_memory_utilization 反推，run 之间会漂
     # （2026-12-09 实测同一配置两次跑 20,992 vs 5,120 token，差 4 倍），
     # 而"批上限"直接由它决定，所以 S2 起必须钉死（ADR 0001 D-9/D-13）。

@@ -275,6 +275,85 @@ async def t_max_wait() -> None:
         check("max_wait 为负直接拒绝", False)
 
 
+async def t_budget_pack() -> None:
+    """token 预算装箱：预算内尽量装、装不下的退回、老化置顶、单条超预算强制单发。"""
+
+    def rec(tokens: int, rid: str) -> FakeRec:
+        return FakeRec(request_id=rid, prompt_tokens=tokens)
+
+    def pack(budget: int, items: list[tuple[int, int]], n: int = 3, limit: int = 15):
+        b = BarrierBatcher(engine=FakeEngine(), admit_q=asyncio.Queue(), max_num_seqs=limit,
+                           spawn=lambda r, c: asyncio.sleep(0), policy="budget",
+                           token_budget=budget, starvation_n=n, log=lambda *_: None)
+        cands = [(rec(t, f"r{i}"), s) for i, (t, s) in enumerate(items)]
+        chosen, left, info = b._pack(cands, limit)
+        return chosen, left, info
+
+    # 1) 预算内尽量装，装不下的退回并记一次跳过
+    chosen, left, info = pack(1900, [(1200, 0), (200, 0), (200, 0), (200, 0), (200, 0)])
+    check("装箱不超预算（1200+200×3=1800 ≤ 1900）", len(chosen) == 4,
+          f"{len(chosen)} 条 / used={info['used_tokens']}")
+    check("装不下的退回下一批而不是丢弃", len(left) == 1 and left[0][1] == 1,
+          f"退回 {len(left)} 条，跳过计数 {left[0][1] if left else '-'}")
+    check("账本记下预算与装箱结果",
+          info["token_budget"] == 1900 and info["n_skipped"] == 1, str(info))
+
+    # 2) 遇到装不下的就跳过它、继续装后面的（这才是"装箱"而非"截断"）
+    chosen, left, _ = pack(1000, [(400, 0), (900, 0), (400, 0), (200, 0)])
+    check("跳过装不下的长请求、继续装后面的短请求", [r.prompt_tokens for r in chosen] == [400, 400, 200],
+          f"{[r.prompt_tokens for r in chosen]}")
+
+    # 3) 老化置顶：跳过次数到点的请求排到队首（不是强塞，避免超预算被引擎拆步）
+    chosen, left, info = pack(1000, [(700, 0), (900, 2)], n=2)
+    check("跳过 N 次的请求置顶（900 抢在 700 前）", chosen[0].prompt_tokens == 900,
+          f"首条 {chosen[0].prompt_tokens}")
+    check("被挤掉的短请求退回并累加跳过计数", left and left[0][0].prompt_tokens == 700 and left[0][1] == 1,
+          str([(r.prompt_tokens, s) for r, s in left]))
+
+    # 4) 单条就超预算：必须单发，否则永久饿死（并记账）
+    chosen, left, info = pack(1000, [(2000, 0)])
+    check("单条超预算时强制单发（不许无限等待）",
+          len(chosen) == 1 and info["n_forced_solo"] == 1, str(info))
+
+    # 5) fcfs 不看预算：同样候选全取
+    b = BarrierBatcher(engine=FakeEngine(), admit_q=asyncio.Queue(), max_num_seqs=15,
+                       spawn=lambda r, c: asyncio.sleep(0), policy="fcfs",
+                       token_budget=1000, log=lambda *_: None)
+    cands = [(rec(2000, f"f{i}"), 0) for i in range(3)]
+    chosen, left, _ = b._pack(cands, 15)
+    check("fcfs 不受 token 预算约束（全取）", len(chosen) == 3 and not left, f"{len(chosen)} 条")
+
+    # 6) 装不下退回的请求，下一批优先被取（否则会被新来的持续插队 = 饿死）
+    q: asyncio.Queue = asyncio.Queue()
+    for t in (400, 900, 400):
+        q.put_nowait(rec(t, f"q{t}"))
+    b = BarrierBatcher(engine=FakeEngine(), admit_q=q, max_num_seqs=15,
+                       spawn=lambda r, c: asyncio.sleep(0), policy="budget",
+                       token_budget=1000, log=lambda *_: None)
+    first = await b._collect()
+    check("第一次装箱：装上 400+400，900 被退回", [r.prompt_tokens for r in first] == [400, 400],
+          f"{[r.prompt_tokens for r in first]}")
+    check("退回的进了 _pending", len(b._pending) == 1 and b._pending[0][0].prompt_tokens == 900,
+          str([(r.prompt_tokens, s) for r, s in b._pending]))
+    second = await b._collect()
+    check("下一批优先取退回的 900（不会被新请求插队）",
+          [r.prompt_tokens for r in second] == [900], f"{[r.prompt_tokens for r in second]}")
+
+    # 7) budget 没给预算直接拒绝
+    try:
+        BarrierBatcher(engine=FakeEngine(), admit_q=asyncio.Queue(), max_num_seqs=15,
+                       spawn=lambda r, c: asyncio.sleep(0), policy="budget")
+    except ValueError:
+        check("policy=budget 缺 token_budget 直接拒绝", True)
+    else:
+        check("policy=budget 缺 token_budget 直接拒绝", False)
+
+    # 8) 空轮询不许把候选吞掉：limit 小于候选数时，多的退回
+    chosen, left, _ = pack(10_000, [(200, 0)] * 5, limit=3)
+    check("候选多于空槽时只取空槽数、其余退回", len(chosen) == 3 and len(left) == 2,
+          f"取 {len(chosen)} 退 {len(left)}")
+
+
 async def _collect_meta(sink: list[Any], meta: Any) -> None:
     sink.append(meta)
 
@@ -348,6 +427,7 @@ async def main() -> int:
     await t_no_serial()
     await t_meta()
     await t_max_wait()
+    await t_budget_pack()
     await t_ids_monotonic()
     await t_passthrough()
     await t_pause_degraded()
