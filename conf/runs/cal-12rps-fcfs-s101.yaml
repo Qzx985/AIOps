@@ -5,7 +5,7 @@
 # 预算改 16384、KV 钉在 20,992，调度路径不同，旧拐点不能直接沿用
 # （smoke2 在 3.5 rps 下引擎侧排队仅 1.9 ms，离饱和很远）。
 #
-# 判据：看 `engine_queue_wait` 从哪个到达率开始离开 0——那才是容量拐点。
+# 判据：看 engine_queue_wait 从哪个到达率开始离开 0——那才是容量拐点。
 # 容量由并发常数决定（max_num_seqs=15 / 单条端到端时长），与到达率无关。
 
 run_id: cal-12rps-fcfs-s101
@@ -17,14 +17,15 @@ workload:
   arrival_rate_rps: 12
   duration_s: 20
   max_tokens: 64
-  # 标定期把在飞上限抬到 256：128 会在饱和档把请求丢成 client_overflow，
+  # 标定期把在飞上限抬到 256：64 会在饱和档把请求丢成 client_overflow，
   # 那是客户端放弃，不是服务端容量不足，会把拐点判晚
   max_in_flight: 256
   long_ratio: 0.5
   # 仍按 cap/λ 预注册：15/12 = 1.25 s -> 2 s
   discard_start_s: 2
 
-policy_config:/n  max_wait_ms: 50
+policy_config:
+  max_wait_ms: 50
 
 service_config: conf/service/pinned-kv.yaml
 
@@ -32,5 +33,5 @@ model_revision: b968826d9c46dd6066d109eabc6255188de91218
 engine: vllm 0.34.0
 
 notes: |
-  到达率标定 12 rps（fcfs, max_wait=50 ms）。只跑 20 s，用于找拐点，
+  到达率标定 12 rps（fcfs, max_wait=50 ms）。只跑 20 s 用于找拐点，
   不用于统计推断；曲线定下来后三档由 S3 的 m-* manifest 重新预注册。
