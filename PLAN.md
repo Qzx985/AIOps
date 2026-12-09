@@ -111,7 +111,7 @@
 ### S1 正常闭环
 - [x] `src/p1/observe/schema.sql`（7 张表）
 - [x] SQLite writer + `runs` 落库
-- [ ] open-loop 负载器（泊松到达、长短两类、固定 seed、预 tokenize）
+- [x] open-loop 负载器（泊松到达、长短两类、固定 seed、预 tokenize）
 - [ ] `make run` + manifest 校验（`git diff --quiet conf/`）
 - [ ] `make replay` 序列 hash 校验
 - [ ] `make accept` 验收脚本
@@ -242,6 +242,7 @@ D:\AIOps\
 | 12-08 | S0 | 清单 10 完成：`conf/slo.yaml` v1 预注册（SLO 250 ms、告警三条、混叠对照容差 10%），§3 全部填满无 TODO，S0 10/10。**G0 通过**：段耗时 vs GPU 事件最大 3.54 ms < 5 ms、tokenize 单列 0.198–0.618 ms | **G0 通过** | `g0` | S1：schema + 观测落库 + 正式负载器 + make accept |
 | 12-09 | S1 | 清单 1 完成：`src/p1/observe/schema.sql` 7 张表（STRICT、外键、状态枚举、账本触发器），`scripts/s1_verify_schema.py` 20/20 PASS。口径：只存原始量不建派生列（B.8）、actions 一行=一次状态迁移（B.15） | G1 未过（S1 2/7） | — | S1 第 2 步：SQLite writer + runs 落库 |
 | 12-09 | S1 | 清单 2 完成：`observe/db.py`（版本闸/WAL/事务）+ `observe/writer.py`（provenance/行构造/契约校验），`scripts/s1_verify_writer.py` 33/33 PASS。**SSE `done` 事件补五个原始 ns + `engine_metrics_s`**（原先只有派生 ms，B.7 的"五段真实落库"无从谈起）。schema v1 两处修订：planned_ns 与 arrived_ns 放开为可空，status 增 `client_overflow`（负载器丢弃≠服务端拒收，且不进分母） | G1 未过（S1 2/7） | — | S1 第 3 步：正式 open-loop 负载器 |
+| 12-09 | S1 | 清单 3 完成：`loadgen/open.py`（计划先行 → 照单发车；泊松间隔；长短两档 prompt 池按 token 数建，预 tokenize 后不再 encode；自旋 1 ms 到点）+ `scripts/s1_verify_loadgen.py` 18/18 PASS。同 seed 序列 hash `adfe0961…` 可复现、换 seed 变；30 s @3.5 rps 对假服务跑 103 条全 success，`client_lag` p50 0.048 / p99 1.335 ms（G1 的 5 ms 线有余量）；纯 sleep 对照 p99 1.789 ms。记录已能整批入库并在库里重算 lag/ttft | G1 未过（S1 3/7） | — | S1 第 4 步：`make run` + manifest 校验 |
 
 > 每次收工追加一行。跨会话接手时，只看本表最后一行 + §5 未勾选的项。
 
