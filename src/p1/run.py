@@ -328,6 +328,39 @@ def summarise(store: obsdb.ObsDB, run_id: str, *, plan: lg.Plan,
         "client_lag_ms": _stats(dropped_lags),
     }
 
+    # ---------------------------------------------------------------- 批次账本
+    # 批内构成按 AGENT.md B.17 报"实际处理 token 数 + 离散度 + 等待时间"，
+    # 不报静态 padding（vLLM 没有静态 padding，那个数只能估算）。
+    brows = store.conn.execute(
+        "SELECT n_seqs, sum_prompt_tokens, max_prompt_tokens, min_prompt_tokens, max_wait_ms "
+        "FROM batches WHERE run_id=? ORDER BY formed_ns", (run_id,)).fetchall()
+    with_batch = store.conn.execute(
+        "SELECT COUNT(*) AS c FROM requests WHERE run_id=? AND batch_id IS NOT NULL "
+        "AND is_warmup=0", (run_id,)).fetchone()["c"]
+    sizes = [r["n_seqs"] for r in brows]
+    hist: dict[str, int] = {}
+    for s in sizes:
+        hist[str(s)] = hist.get(str(s), 0) + 1
+    max_seqs = (service_info.get("engine") or {}).get("max_num_seqs")
+    batch_block = {
+        "n_batches": len(brows),
+        "n_requests_with_batch_id": with_batch,
+        "size": {
+            "min": min(sizes) if sizes else None,
+            "max": max(sizes) if sizes else None,
+            "mean": round(sum(sizes) / len(sizes), 2) if sizes else None,
+        },
+        "size_hist": dict(sorted(hist.items(), key=lambda kv: int(kv[0]))),
+        "max_num_seqs": max_seqs,
+        # 填充率 = 平均批大小 / 每批条数上限（D8）。这是"组批有没有真的发生"的直接指标，
+        # 欠载区它会接近 1/max_num_seqs，必须如实报。
+        "fill_ratio": (round(sum(sizes) / len(sizes) / max_seqs, 4)
+                       if sizes and max_seqs else None),
+        "sum_prompt_tokens": _stats([float(r["sum_prompt_tokens"]) for r in brows]),
+        "max_wait_ms": _stats([float(r["max_wait_ms"]) for r in brows
+                               if r["max_wait_ms"] is not None]),
+    }
+
     slo = yaml.safe_load((REPO / "conf/slo.yaml").read_text(encoding="utf-8"))
     target = float(slo["slo"]["short_p95_ttft_ms"])
     p95 = blocks["short"]["ttft_ms"]["p95"]
@@ -363,6 +396,7 @@ def summarise(store: obsdb.ObsDB, run_id: str, *, plan: lg.Plan,
         "client_lag_ms": _stats(lags),
         "engine_queue_wait_ms": _stats(engine_qw),
         "by_class": blocks,
+        "batches": batch_block,
         "slo": {
             "metric": "short.ttft_ms.p95",
             "target_ms": target,
@@ -375,12 +409,27 @@ def summarise(store: obsdb.ObsDB, run_id: str, *, plan: lg.Plan,
 
 
 def known_gaps(man: Manifest, summary: dict[str, Any]) -> list[str]:
+    b = summary.get("batches") or {}
+    if man.policy == "passthrough":
+        policy_gap = ("policy=passthrough：服务层不组批，batches 表为空；"
+                      "本 run 只用作 S1 闭环回归，不是实验数据")
+    elif b.get("n_batches"):
+        policy_gap = (
+            f"policy={man.policy}：{b['n_batches']} 个批次，批大小 "
+            f"{b['size']['min']}–{b['size']['max']}（均值 {b['size']['mean']}），"
+            f"填充率 {b['fill_ratio']}（均值 / max_num_seqs={b.get('max_num_seqs')}）；"
+            "本阶段无 max_wait 定时器与 token 预算装箱，批大小由到达率决定")
+    else:
+        policy_gap = f"policy={man.policy}：库里没有批次行（服务端 batches.jsonl 缺失？）"
+
     gaps = [
         "服务与负载器同机运行，未绑核（PLAN §10 风险；S1 未处理，会影响 client_lag 与吞吐）",
-        f"policy={man.policy}：服务层不组批，batches 表为空；本 run 是闭环验证，不是 S3 实验数据",
+        policy_gap,
         "单 seed、单次运行：本 run 不用于统计推断",
-        "KV 池未用 --kv-cache-memory 钉死（ADR 0001 D-13 要求 S3 前处理），批上限仍是观测量",
     ]
+    if not (summary.get("service") or {}).get("kv_cache_memory_bytes"):
+        gaps.append("KV 池未钉死（gpu_memory_utilization 反推）：run 之间会漂，"
+                    "批上限是观测量而非常量（ADR 0001 D-13）")
     w = summary.get("window") or {}
     if w.get("discard_start_s"):
         gaps.append(
@@ -400,6 +449,51 @@ def known_gaps(man: Manifest, summary: dict[str, Any]) -> list[str]:
 # ============================================================================
 # 主流程
 # ============================================================================
+
+
+def _batch_rows(session_dir: str | None, run_id: str, policy: str) -> list[tuple[Any, ...]]:
+    """从服务端 `batches.jsonl` 读批次账本，转成 `batches` 表的行元组。
+
+    为什么从服务端的 trace 读，而不是让服务直接写库：
+    服务不知道 run_id（它是被 run.py 起的子进程），也拿不到库路径；
+    让服务直接写库等于把"一个 run 一次写入"的事务边界拆到两个进程里。
+    trace 由服务落、由 run.py 在**同一个事务顺序**里入库，边界才清楚。
+
+    warmup 批整批剔除：batches 表没有 is_warmup 列，留着会变成一条指向空的孤儿批，
+    把批次统计（平均批大小、填充率）算歪。判据是"批内 request_id 全是 warmup-"。
+    """
+    if not session_dir:
+        return []
+    p = Path(session_dir) / "batches.jsonl"
+    if not p.exists():
+        return []
+    if policy not in ("fcfs", "budget"):
+        # schema 的 CHECK 只认这两个；passthrough 没有组批语义，不入账本
+        return []
+    out: list[tuple[Any, ...]] = []
+    for line in p.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        b = json.loads(line)
+        ids = b.get("request_ids") or []
+        if ids and all(str(x).startswith("warmup-") for x in ids):
+            continue
+        out.append((
+            run_id,
+            str(b["batch_id"]),
+            policy,
+            int(b["formed_ns"]),
+            int(b["submit_ns"]),
+            int(b["n_seqs"]),
+            int(b["sum_prompt_tokens"]),
+            int(b["max_prompt_tokens"]),
+            int(b["min_prompt_tokens"]),
+            b.get("max_wait_ms"),
+            b.get("oldest_request_id"),
+            b.get("notes"),
+        ))
+    out.sort(key=lambda r: r[3])
+    return out
 
 
 def run_once(man: Manifest, *, db_path: Path, skip_guard: bool = False,
@@ -491,9 +585,15 @@ def run_once(man: Manifest, *, db_path: Path, skip_guard: bool = False,
             rows.append(request_row(
                 run_id=man.run_id, request_id=r.request_id, prompt_class=r.prompt_class,
                 max_tokens=r.max_tokens, planned_ns=r.planned_ns, sent_ns=r.sent_ns,
-                done=r.done, status=r.status, error=r.error).params())
+                done=r.done, status=r.status, error=r.error,
+                batch_id=(r.done or {}).get("batch_id")).params())
+
+        # 写入顺序必须是先 batches 后 requests：requests.batch_id 有
+        # (run_id, batch_id) 复合外键指向 batches，反了就是外键失败（交接单 §4）。
+        brows = _batch_rows(info.get("session_dir"), man.run_id, man.policy)
+        nb = store.insert_batches(brows)
         n = store.insert_requests(rows)
-        print(f"[db] 写入 {n} 行（含 {len(warm)} 条 warmup）", flush=True)
+        print(f"[db] 写入 {n} 行（含 {len(warm)} 条 warmup）+ {nb} 个批次", flush=True)
         store.finish_run(man.run_id)
 
         summary = summarise(
@@ -501,6 +601,8 @@ def run_once(man: Manifest, *, db_path: Path, skip_guard: bool = False,
             service_info={
                 "startup_seconds": health.get("startup_seconds"),
                 "kv_cache": info.get("kv_cache"),
+                "kv_cache_memory_bytes": cfg.kv_cache_memory_bytes,
+                "policy": cfg.policy,
                 "engine": info.get("engine"),
                 "host": cfg.host, "port": cfg.port,
             },

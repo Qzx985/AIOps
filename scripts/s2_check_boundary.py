@@ -71,19 +71,63 @@ def analyse(session: Path) -> dict[str, Any]:
             "它没有组批账本——换一个 fcfs/budget 的 run 再查。")
     if not requests:
         raise SystemExit(f"{session}/requests.jsonl 是空的")
+    sched_by_req = {r["request_id"]: scheduled_ns(r) for r in requests}
+    return _verdict(batches, sched_by_req, n_requests=len(requests), source=str(session))
 
-    by_req = {r["request_id"]: r for r in requests}
+
+def analyse_db(db_path: Path, run_id: str) -> dict[str, Any]:
+    """从观测库判——这才是 G2 要的口径：`requests.batch_id` 必须能 join 上 batches。
+
+    与 trace 版读的是同一批事实，但走的是"落库后"的路径：
+    如果入库时 batch_id 丢了/写错了，trace 版会 PASS 而这里会 FAIL。
+    """
+    import sqlite3
+
+    if not db_path.exists():
+        raise SystemExit(f"库不存在：{db_path}")
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    brows = conn.execute(
+        "SELECT batch_id, policy, formed_ns, submit_ns, n_seqs, max_wait_ms, notes "
+        "FROM batches WHERE run_id=? ORDER BY formed_ns", (run_id,)).fetchall()
+    if not brows:
+        raise SystemExit(f"{run_id} 在库里没有批次行（batches 表）")
+    rrows = conn.execute(
+        "SELECT request_id, batch_id, engine_metrics_json FROM requests "
+        "WHERE run_id=? AND is_warmup=0", (run_id,)).fetchall()
+
+    batches = [dict(b, request_ids=[]) for b in brows]
+    by_id = {b["batch_id"]: b for b in batches}
+    sched_by_req: dict[str, int | None] = {}
+    for r in rrows:
+        sched_by_req[r["request_id"]] = scheduled_ns(dict(r))
+        bid = r["batch_id"]
+        if bid is None:
+            continue
+        if bid not in by_id:
+            raise SystemExit(f"{r['request_id']} 的 batch_id={bid} 在 batches 表里不存在（外键怎么会过？）")
+        by_id[bid]["request_ids"].append(r["request_id"])
+
+    empty = [b["batch_id"] for b in batches if not b["request_ids"]]
+    conn.close()
+
+    res = _verdict(batches, sched_by_req, n_requests=len(rrows),
+                   source=f"{db_path}::{run_id}")
+    res["batches_without_requests"] = empty
+    if empty:
+        res["all_pass"] = False
+    return res
+
+
+def _verdict(batches: list[dict[str, Any]], sched_by_req: dict[str, int | None],
+             *, n_requests: int, source: str) -> dict[str, Any]:
     rows: list[dict[str, Any]] = []
     missing: list[str] = []
 
     for b in batches:
         sched: list[int] = []
         for rid in b.get("request_ids") or []:
-            r = by_req.get(rid)
-            if r is None:
-                missing.append(rid)
-                continue
-            s = scheduled_ns(r)
+            s = sched_by_req.get(rid)
             if s is None:
                 missing.append(rid)
                 continue
@@ -132,10 +176,10 @@ def analyse(session: Path) -> dict[str, Any]:
     ok = [r for r in checked if r["ok"]]
     sizes = [r["n_seqs"] for r in checked if r.get("n_seqs")]
     return {
-        "session_dir": str(session),
+        "source": source,
         "tolerances": {"spread_ms": SPREAD_TOL_MS, "submit_delta_ms": SUBMIT_TOL_MS},
         "n_batches": len(batches),
-        "n_requests": len(requests),
+        "n_requests": n_requests,
         "n_checked": len(checked),
         "n_pass": len(ok),
         "all_pass": len(ok) == len(checked) and not missing,
@@ -159,14 +203,22 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="G2 批次边界对齐校验")
     ap.add_argument("--session-dir", default=None,
                     help="服务端 trace 目录；缺省取 artifacts/traces 下最新一个")
+    ap.add_argument("--run-id", default=None, help="从这个 run 的库里判（G2 的正式口径）")
+    ap.add_argument("--db", default=None, help="观测库路径，配合 --run-id")
     ap.add_argument("--json", default=None, help="把完整结果写到这个文件")
     ap.add_argument("--quiet", action="store_true", help="只打汇总，不逐批列表")
     args = ap.parse_args()
 
-    session = Path(args.session_dir) if args.session_dir else latest_session(REPO / "artifacts/traces")
-    res = analyse(session)
+    if args.run_id:
+        from p1.observe import db as obsdb  # noqa: PLC0415
 
-    print(f"session   {res['session_dir']}")
+        dbfile = Path(args.db) if args.db else obsdb.DEFAULT_DB_PATH
+        res = analyse_db(dbfile, args.run_id)
+    else:
+        session = Path(args.session_dir) if args.session_dir else latest_session(REPO / "artifacts/traces")
+        res = analyse(session)
+
+    print(f"来源      {res['source']}")
     print(f"批次 {res['n_batches']}  请求 {res['n_requests']}  可判 {res['n_checked']}  "
           f"通过 {res['n_pass']}")
     bs = res["batch_size"]
