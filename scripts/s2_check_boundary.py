@@ -100,7 +100,12 @@ def analyse_db(db_path: Path, run_id: str) -> dict[str, Any]:
     by_id = {b["batch_id"]: b for b in batches}
     sched_by_req: dict[str, int | None] = {}
     for r in rrows:
-        sched_by_req[r["request_id"]] = scheduled_ns(dict(r))
+        # 库里列名是 engine_metrics_json（原样存的引擎 stats），
+        # 与 trace 里的 engine_metrics_s 是同一样东西的两种载体——这里统一成一种再判，
+        # 否则会得出"212 条全缺 scheduled_ts"的假 FAIL。
+        raw = r["engine_metrics_json"]
+        sched_by_req[r["request_id"]] = scheduled_ns(
+            {"engine_metrics_s": json.loads(raw) if raw else None})
         bid = r["batch_id"]
         if bid is None:
             continue

@@ -4,7 +4,7 @@
 > 用法：新开一个会话做开发，让它先读这两个文件，再看 §9 进度日志最后一行，就知道该接哪里。
 > 当前阶段的详细交接见 `docs/handoff/S2-handoff.md`；已完成阶段的报告见 `docs/reports/S0-stage-report.md`、`docs/reports/S1-stage-report.md`。
 
-**当前状态**：`S1 完成（8/8）` ｜ 最近更新 2026-12-09 ｜ 阶段 S2 / **G1 已通过**（tag `g1`）
+**当前状态**：`S2 进行中` ｜ 最近更新 2026-12-09 ｜ G1 已通过（tag `g1`）；S2 第 1 步（准入队列+barrier）与第 4 步（ledger 落库）已交，未过 G2
 
 ---
 
@@ -120,12 +120,12 @@
 - [x] `client_lag` 分布检查
 
 ### S2 组批两版
-- [ ] 准入队列（`max_wait` 定时器、token 预算）
-- [ ] FCFS 组批器
+- [x] 准入队列（准入队列 + 自由槽位派发；`max_wait` 定时器待 S2 第 2 步）
+- [x] barrier 提交到 vLLM（pause_fast：gather 已证伪，见 §9 12-09 行）
+- [x] batch ledger 落库（batches 205 行 + requests.batch_id 全 join）
+- [x] 批次边界对齐验证脚本（`scripts/s2_check_boundary.py`，trace 版与库版双路）
+- [ ] FCFS 组批器（自由槽位已实现，`max_wait` 未接）
 - [ ] token 预算组批器（装箱 + 防长请求饿死）
-- [ ] barrier 提交到 vLLM
-- [ ] batch ledger 落库
-- [ ] 批次边界对齐验证脚本
 
 ### S3 主实验
 - [ ] 12 份 manifest（§6 命名）
@@ -260,6 +260,8 @@ D:\AIOps\
 | 12-09 | S1 | 清单 4 完成：`make run` 端到端跑通 **n-s101**（212 条全 success，ttft p50 119.9 / p95 211.5 / p99 632.9 ms，lag p99 1.17 ms，SLO 250 PASS，git_dirty=0，213 行落库含 1 条 warmup）。**发现两个真问题**：①关停顺序——`killpg(SIGTERM)` 直接打死 EngineCore，主进程 output_handler 抛 `EngineDeadError`；改为先给主进程 SIGINT 走 lifespan，验证 26.2 s 启动 / 3.3 s 干净停止 / 0 ERROR。②3 s 冷启动堆积：5 条请求 ttft 487–700 ms，对应 `engine.queue_wait` 362–559 ms，而服务侧 queue_wait 仅 0.05 ms——再次证明"是否排队只能看 engine.queue_wait" | G1 未过（S1 4/7） | — | 定稳态窗口规则 |
 | 12-09 | S1 | 定**稳态窗口规则**：`workload.discard_start_s` 进 manifest 预注册、随哈希落库；延迟统计取 `[load_t0+discard, ∞)`，计数类指标不受影响；丢弃段不删数据、单独报。schema 升 **v2**（runs 增 `discard_start_s` / `load_t0_ns`）+ v1→v2 加法迁移（真实库已迁）。`scripts/window_stats.py` 对账 n-s101：discard 0/3/5/8 s → p95 211.5/**214.3**/186.3/188.1、p99 632.9/667.7/**225.1**/225.1、>250ms 6/6/**1**/1；丢弃 25 条（p50 145.6）。**3 s 反而更差**，说明 N 只由 cap/λ 推、不按结果调。`make test` 72 项全过 | G1 未过（S1 4/7） | — | S1 第 5 步：`make replay` 序列 hash 校验 |
 | 12-09 | S1 | 清单 5–7 完成：`make replay` 比对 `46ce2dd7…` **REPLAY OK**；`scripts/s1_lag_probe.py` 0.5 rps × 60 s 测四种自旋（n=34）：纯 sleep p99 7.33 / spin1 4.02 / spin5 2.34 / **spin10 0.074 ms** → 归因为 `asyncio.sleep` 最多晚醒 ~7 ms，自旋窗口小于过冲量时完全无效，默认改 10 ms（ADR 0002 D-15）。`scripts/s1_accept.py` + `make accept` 固化 G1 十条判据 → **10/10 PASS**。另加 `--resummary`：从库重算历史 summary（n-s101 重算后数字一字未变，仅新增 window 块） | **G1 通过** | `g1` | **S2 从 `docs/handoff/S2-handoff.md` 开始**（组批两版 + G2 边界对齐；开工前先跑 `make test/replay/accept`） |
+| 12-09 | S2 | **探针先证伪了交接单 §5 的 gather 方案**：15 条 gather 提交 12 次只有 1 次落进同一 step，其余拆成 [8,7] [9,6] [12,3] [14,1]，晚到 2–4 条 prefill 晚 12–14 ms；根因是 `EngineCore._process_input_queue` 收到第一条就退出阻塞等待、只排空那一刻队列里的消息就 step。改用 `pause_generation(mode=keep)` 冻调度 → add 整批 → resume，极差恒 0.000 ms（7/8 批）；绕开公开封装里固定 20 ms 的 sleep，开销 21.0→1.1–1.6 ms/批。**顺带查出 KV 池同配置两次跑 20,992 vs 5,120 token（4 倍）**，长批被拆 4 波、极差 6.8 s，故新增 `conf/service/pinned-kv.yaml` 钉到 3,095,396,352 B（328 blocks = 20,992） | G2 未过（第 1 步进行中） | — | 定派发模型 |
+| 12-09 | S2 | 第 1 步 + 第 4 步完成：准入队列 + barrier 提交（自检 29/29），smoke1（严格串行）G2 39/39 但 TTFT p95 **1841 ms**；改自由槽位后 smoke2 G2 **207/207**、极差全 0.000 ms、TTFT p95 **167 ms**（SLO PASS）。smoke3 验 ledger 落库：205 批、212 条全 join、孤儿批 0、`s2_check_boundary --run-id` 205/205 PASS。**两个待解决**：①批大小均值 1.03（fill_ratio 0.069）——3.5 rps 在最终配置下远未饱和，没有 max_wait 就没有可凑的批；②D-13 的 0.5/3.5/4.0 是 S0 旧配置标定，需在最终配置下重标 | G2 未过（待重标到达率 + max_wait） | — | 重标容量 → max_wait → budget |
 
 > 每次收工追加一行。跨会话接手时，只看本表最后一行 + §5 未勾选的项。
 
