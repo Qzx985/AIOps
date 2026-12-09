@@ -104,6 +104,15 @@ async def lifespan(app: FastAPI):
     print(f"[startup] policy={cfg.policy} max_num_seqs={cfg.max_num_seqs}", flush=True)
 
     # S2：组批权在服务层（D6）。passthrough 保留 S1 语义，只用于回归对照。
+    # S3（ADR 0004）：token 预算从引擎闸门解耦成组批器自己的参数——
+    # 引擎的 max_num_batched_tokens 退回"安全上限"的角色，组批器按 token_budget 装箱。
+    # 两者必须满足 token_budget ≤ max_num_batched_tokens，否则一批超单步预算、
+    # 被引擎拆成两个 step，G2 的"整批同一 step"当场失效。
+    budget = cfg.token_budget or cfg.max_num_batched_tokens
+    if budget > cfg.max_num_batched_tokens:
+        raise ValueError(
+            f"token_budget={budget} 超过引擎 max_num_batched_tokens="
+            f"{cfg.max_num_batched_tokens}：这批会被拆成多个 step，边界失效")
     batcher = BarrierBatcher(
         engine=app.state.engine,
         admit_q=app.state.admit_q,
@@ -113,16 +122,17 @@ async def lifespan(app: FastAPI):
         max_wait_ms=cfg.max_wait_ms,
         # 装箱的上限取引擎单步 token 预算（第二道闸，ADR 0001 D-11）：
         # 超过它引擎会把一批拆成两个 step，边界就没了
-        token_budget=cfg.max_num_batched_tokens,
+        token_budget=budget,
         starvation_n=cfg.starvation_n,
+        batch_target=cfg.batch_target,
         on_batch=lambda meta: _persist_batch(app, meta),
     )
     app.state.batcher = batcher
     dispatcher = asyncio.create_task(batcher.run(), name="batcher")
     app.state.dispatcher = dispatcher
     print(f"[startup] batcher ready (policy={cfg.policy}, "
-          f"max_wait={cfg.max_wait_ms} ms, token_budget={cfg.max_num_batched_tokens}, "
-          f"starvation_n={cfg.starvation_n})", flush=True)
+          f"max_wait={cfg.max_wait_ms} ms, token_budget={budget}, "
+          f"batch_target={cfg.batch_target}, starvation_n={cfg.starvation_n})", flush=True)
 
     try:
         yield
@@ -253,7 +263,8 @@ def build_app(config_path: str | None = None,
         d["policy"] = app.state.cfg.policy
         d["max_wait_ms"] = app.state.cfg.max_wait_ms
         d["starvation_n"] = app.state.cfg.starvation_n
-        d["token_budget"] = app.state.cfg.max_num_batched_tokens
+        d["token_budget"] = app.state.cfg.token_budget or app.state.cfg.max_num_batched_tokens
+        d["batch_target"] = app.state.cfg.batch_target
         d["kv_cache_tokens_hint"] = 26624
         d["session_dir"] = str(app.state.session_dir)
         return JSONResponse(d)
@@ -346,6 +357,10 @@ def main() -> None:
     # "跑之前定死"这件事落在 manifest 哈希上（B.5 / B.10）。
     ap.add_argument("--max-wait-ms", type=float, default=None)
     ap.add_argument("--starvation-n", type=int, default=None)
+    # S3（ADR 0004）：攒批目标与 token 预算。同样是策略参数、同样由 manifest 预注册，
+    # 走命令行覆盖进 cfg，不进服务配置文件——否则会躲过 manifest 哈希（B.10）。
+    ap.add_argument("--batch-target", type=int, default=None)
+    ap.add_argument("--token-budget", type=int, default=None)
     args = ap.parse_args()
 
     cfg = ServiceConfig.load(args.config)
@@ -354,6 +369,10 @@ def main() -> None:
         overrides["max_wait_ms"] = args.max_wait_ms
     if args.starvation_n is not None:
         overrides["starvation_n"] = args.starvation_n
+    if args.batch_target is not None:
+        overrides["batch_target"] = args.batch_target
+    if args.token_budget is not None:
+        overrides["token_budget"] = args.token_budget
     application = build_app(args.config, overrides)
     import uvicorn
 

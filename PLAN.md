@@ -5,7 +5,7 @@
 > 已完成阶段的报告见 `docs/reports/S0-stage-report.md`、`docs/reports/S1-stage-report.md`、`docs/reports/S2-stage-report.md`。
 > S2 的详细交接单 `docs/handoff/S2-handoff.md` 保留作流程物证（其 §5 的 gather 方案已被证伪，见 S2 报告 §4.1）。
 
-**当前状态**：`S2 完成（6/6）` ｜ 最近更新 2026-12-09 ｜ **G2 已通过**（tag `g2`）
+**当前状态**：`S3 进行中（杠杆已落地，pilot 未跑）` ｜ 最近更新 2026-12-09 ｜ **G2 已通过**（tag `g2`）
 
 ---
 
@@ -129,7 +129,11 @@
 - [x] token 预算组批器（装箱 + 老化防饿死；**实测在本架构下预算不成为约束**，见 §9）
 
 ### S3 主实验
-- [ ] 12 份 manifest（§6 命名）
+- [x] 定档：三档选点规则、`batch_target`、`token_budget`、CI 口径、run 时长（ADR 0004 + `conf/g3.yaml`，跑数据前 commit）
+- [x] 攒批目标 `batch_target`（`batcher.py`；等够 N 个空槽才发车，N=1 保持 S2 行为；自检 +6 项）
+- [x] token 预算从引擎闸门解耦（`policy_config.token_budget`，引擎仍 16,384 当安全上限；自检 +4 项）
+- [ ] pilot 3 组（`s3-pilot-*`）：确认两版真的分开、批大小到预期、实测两版容量
+- [ ] 按 pilot 容量定三档，写 12 份 manifest（§6 命名，先 commit 再跑）
 - [ ] 跑完 12 组
 - [ ] 到达率–P95 TTFT 曲线（长短分开）
 - [ ] 吞吐 / 每秒输出 token / 峰值显存图
@@ -189,8 +193,22 @@
 | 并发上限降低 | `f-conc-s{101,102,103}` + `f-conc-s901` | 4 | |
 | 混叠对照 | `c-burst-*` / `c-conc-*` | 2+ | 迭代调强度至 P95 匹配 |
 | 处置验证 | `a-{arrival\|len\|conc}-before/after` | 6 | 每类各一对 |
+| pilot（不占正式 id） | `s3-pilot-*` | 3+ | 只在 pilot 阶段用；正式 12 组不占这些 id |
 
 合计约 35 个 run，每 run 60–90 s，**机时 < 1 小时**。瓶颈是代码，不是算力。
+
+**主实验矩阵的三个旋钮（ADR 0004，逐 run 预注册）**：
+
+| 键 | fcfs 臂 | budget 臂 | 说明 |
+|---|---|---|---|
+| `policy_config.batch_target` | 8 | 8 | 等够 8 个空槽才发车；漏写会静默退回 1（= S2 行为，两版重合） |
+| `policy_config.token_budget` | 不写（不看它） | 2048 | 引擎仍 16,384 当安全上限；2,048 是"不改引擎配置下最紧的预算" |
+| `policy_config.max_wait_ms` | 50 | 50 | 沿用 S2 预注册值，两臂一致 |
+| `workload.duration_s` | 90 | 90 | 60 s 在 2 rps 档只剩约 120 条，P95 抖 |
+| `workload.discard_start_s` | `ceil(15/λ)` | `ceil(15/λ)` | 2→8、5→3、7→3；规则不变，λ 变了值跟着变 |
+
+三档到达率的**正式值**在 pilot 实测两版容量后按 `conf/g3.yaml::design.rates_rule` 写入，
+不许看结果挑点（low = 0.4×min(两版容量)、mid = 0.8×容量_budget、high = 1.15×容量_fcfs）。
 
 ---
 
@@ -210,6 +228,14 @@ decode_rate  = (output_tokens - 1) / decode_span
 ```
 
 统计口径：长短分列；P95 附 n；成功率分母 = 提交数，`rejected/timeout/still_queued` 分列。
+
+**置信区间口径（S3 起，ADR 0004 D-20，参数在 `conf/g3.yaml`）**：矩阵是单 seed，
+每个条件只有一个 run，**跨 run 的抽样方差不存在**。所以 G3 的"CI 不重叠"只能来自
+**单 run 内请求之间的 block bootstrap**：块长 = 一个批周期（`batches.submit_ns` 相邻间隔
+中位数 × 到达率），重采样 1,000 次，percentile 法取 95% 区间；不用 iid（同批请求共享
+`processing_start` 与批内尾效应，iid 会把区间做窄）。**只在稳态窗口算**；
+λ > 容量的点 TTFT 非平稳（队列线性增长），P95 随观测时长漂移，**不参与 G3 判定**，
+只报"发散"。
 
 > `client_lag` 与 `arrival_lag` 必须**并列报**（ADR 0003 D-17）：前者测"我们准时发车了吗"，
 > 后者测"请求准时到服务端了吗"。实测差距一个数量级——s2-smoke6 的 p99 分别是
@@ -272,6 +298,7 @@ D:\AIOps\
 | 12-09 | S2 | 第 5 项完成：FCFS 组批器接上 max_wait（自检 37/37）。smoke4（W=50 ms）对照 smoke3（W=0）：批数 205→181、均值 1.03→1.17、fill 0.069→0.078、`max_wait_ms` p50 0.08→50.5（定时器签名）；代价是 `queue_wait` p50 42.9→91.1、TTFT p95 184.8→**238.8 ms**（SLO 只剩 11 ms 余量），prefill 未变（77.6→79.3，屏障仍干净）。G2 库里判 181/181 PASS、极差全 0.000 ms。warmup 改填一批后 5 s 窗口仍成立（p95 278.6→238.8、p99 820.8→285.1，8 s 不再改善）。**查出两个真问题**：①`make accept` 的 `latest_finished` 按 `started_ns` 排序，而那是 perf_counter_ns（per-VM 单调钟），WSL VM 重启会归零——库里出现 smoke2=467 s / smoke3=71.7 s 的倒挂，导致它一直在验旧 run；改按 rowid 排序后才发现smoke4 的 `client_lag` P99 **5.347 ms** 越过 G1-2 的 5 ms 线（3/212 条，max 9.796）。②那 3 条的落点在四个 fcfs run 里逐条重合（t=7.96/34.59 s…）、max 恒 ≈9.79 ms≈自旋窗口，passthrough 为 0——推断是 sleep 过冲超过 10 ms 自旋窗（D-15 记录过的失效模式），**未单独立项验证** | G2 未过（差 token 预算版 + 到达率重标） | — | 重标容量 → budget 装箱 |
 | 12-09 | S2 | 第 3 项完成 + 到达率重标（自检 50/50）。**重标结果**：在飞并发峰值 15、均值 13.7 时按「首提交→末完成」窗口算吞吐——cal-6=5.4 rps、cal-14=5.88 rps、smoke3=3.45 rps（到达受限），**真实容量 ≈ 5.5–5.9 rps**，不是此前估的 9.4；D-13 的 high=4.0 rps 仍在容量以内，三档需整体上移到 2/5/7 量级。**token 预算在本架构里不成为约束**：短档批内 token 最大 1,414、长档 11,524，预算 16,384 从未触及，跳过/老化/强制单发全为 0——因为批大小受「同时释放的槽数」限制（观测最大 10 条，达不到 max_num_seqs=15），不是受 token 预算限制。12 rps 下两版几乎重合：fcfs p95 18,568 ms / budget 19,068 ms，边界 111/111 与 96/96 PASS、极差全 0.000 ms。**另查出**：`batch_id` 随 SSE done 事件回传，still_queued 的请求收不到 done，库里的批就成了「无请求指向的空批」——边界脚本已能区分「判不了」与「不一致」 | G2 未过（两版不可区分） | — | 定 S3 的到达率与 max_wait 组合 |
 | 12-09 | S2 | **G2 通过**。收尾时 `make accept` 卡在 G1-2（client_lag P99 5.347 ms>5）。第一次归因为 sleep 过冲、把自旋 10→20 ms，实测反而 15.887 ms，假设证伪。真因：`sent_ns` 记在 `_one()` 协程内部，测到的是「任务被事件循环调起」的延迟，不是发车延迟；自旋越久积压越多，所以加宽窗口帮倒忙。把记点移到 `create_task` 之前（自旋退回 10 ms）后 P99 **0.035 ms**。同时补出 `arrival_lag`（PLAN §7 原式 arrived−planned）：p99 **11.37 ms**，差额是每请求新建 TCP 连接+accept——只报 0.035 会把开环精度说好 10 倍，故两者并列报（ADR 0003）。验收 run `s2-smoke6-fcfs-w50-s101`：accept **10/10**、边界 182/182、极差全 0.000 ms、make test 72/72、组批器自检 50/50 | **G2 通过** | `g2` | S3：定到达率三档与 max_wait 档位 |
+| 12-09 | S3 | **定档 + 杠杆落地（未跑 GPU）**。接手先复验：make test 72/72、组批器 50/50、accept 10/10。**查出交接单 §6 方案 B 有两处错**：①`app.py` 里 `token_budget` 直接取引擎 `max_num_batched_tokens`，所以"降预算"实际是改引擎配置（=新实验组）；②降引擎闸门会同时约束 fcfs——8 条长请求 8,800 token 被拆成两个 step，G2 边界当场失效。改为**服务层解耦**（`policy_config.token_budget`，引擎仍 16,384 当安全上限，断言 ≤ 上限）。另加 `batch_target`（等够 N 个空槽才发车，N=1 保持 S2 语义）。四件事定档：三档先 2/5/7 跑 pilot 再按实测容量重标、A+B 组合（target=8 + budget=2048）、单 run 内 block bootstrap、90 s + `ceil(15/λ)`。自检 **61/61**（新增 11 项）、make test 72/72 | G3 未过（pilot 未跑） | — | pilot 3 组：确认两版分开 + 实测两版容量 |
 
 
 

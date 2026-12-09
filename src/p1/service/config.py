@@ -38,6 +38,16 @@ class ServiceConfig:
     max_wait_ms: float = 0.0
     # S2：长请求防饿死的老化计数（连续被跳过多少批就置顶）。同样由 manifest 预注册。
     starvation_n: int = 3
+    # S3：攒批目标（条）。1 = S2 行为（有空槽就发，批大小 = 空槽数）；>1 = 等够 N 个
+    # 空槽才发车。用来把批做大，让 token 预算真的能咬住（ADR 0004 D-18）。
+    # 代价是并发均值低于 max_num_seqs，容量会掉——不是免费的，必须实测。
+    batch_target: int = 1
+    # S3：budget 策略的 token 预算（服务层）。None = 取引擎单步预算
+    # max_num_batched_tokens（S2 行为，等价于"预算不成为约束"）。
+    # 解耦出来才能在不改引擎配置、不新开实验组的前提下让预算咬住（ADR 0004 D-19）。
+    # 约束：必须 ≤ max_num_batched_tokens，否则一批会超引擎单步预算、被拆成两个 step，
+    # G2 的"整批同一 step"当场失效（app.py 里断言）。
+    token_budget: int | None = None
     # S2：KV 池钉死。不设时靠 gpu_memory_utilization 反推，run 之间会漂
     # （2026-12-09 实测同一配置两次跑 20,992 vs 5,120 token，差 4 倍），
     # 而"批上限"直接由它决定，所以 S2 起必须钉死（ADR 0001 D-9/D-13）。

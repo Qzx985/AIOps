@@ -55,7 +55,9 @@ MANIFEST_KEYS = {
 # 策略参数（S2）：与 policy 一起预注册，跑完不许改。
 # max_wait 决定"等待"与"填充"的权衡，放在服务配置里会让它躲过 manifest 哈希，
 # 所以必须写在这里，由 run.py 通过 --max-wait-ms 显式传给服务进程。
-POLICY_KEYS = {"max_wait_ms", "starvation_n"}
+# S3（ADR 0004 D-18/D-19）：batch_target 决定"攒批"强度，token_budget 决定
+# budget 策略的装箱上限。两者都直接改变批大小与容量，同属"跑完不许改"的范畴。
+POLICY_KEYS = {"max_wait_ms", "starvation_n", "batch_target", "token_budget"}
 WORKLOAD_KEYS = {
     "prompt_mix", "arrival_rate_rps", "duration_s", "max_tokens",
     "max_in_flight", "long_ratio", "discard_start_s",
@@ -78,6 +80,10 @@ class Manifest:
     max_wait_specified: bool
     starvation_n: int
     starvation_n_specified: bool
+    batch_target: int
+    batch_target_specified: bool
+    token_budget: int | None
+    token_budget_specified: bool
     service_config: str
     model_revision: str
     engine: str
@@ -126,6 +132,10 @@ class Manifest:
             max_wait_specified=("max_wait_ms" in pc),
             starvation_n=int(pc.get("starvation_n", 3)),
             starvation_n_specified=("starvation_n" in pc),
+            batch_target=int(pc.get("batch_target", 1)),
+            batch_target_specified=("batch_target" in pc),
+            token_budget=(int(pc["token_budget"]) if "token_budget" in pc else None),
+            token_budget_specified=("token_budget" in pc),
             service_config=str(raw.get("service_config", "conf/service/default.yaml")),
             model_revision=str(raw.get("model_revision", "")),
             engine=str(raw.get("engine", "")),
@@ -172,6 +182,29 @@ def check_env(man: Manifest) -> dict[str, Any]:
     if man.policy == "budget" and not man.starvation_n_specified:
         # 防饿死策略直接决定尾延迟结论（交接单 §8），必须预注册
         problems.append("policy=budget 必须在 manifest.policy_config 里写明 starvation_n")
+    # S3（ADR 0004）：攒批目标是"用并发换批大小"的旋钮，它一变容量就变，
+    # 所以必须逐 run 显式预注册——漏写会静默退回 S2 的 batch=1，两版直接重合。
+    if man.policy in ("fcfs", "budget") and not man.batch_target_specified:
+        problems.append(
+            f"policy={man.policy} 必须在 manifest.policy_config 里写明 batch_target"
+            f"（1 = S2 行为；漏写等于静默退回不攒批）")
+    if man.batch_target_specified:
+        if not (1 <= man.batch_target <= cfg.max_num_seqs):
+            problems.append(
+                f"batch_target={man.batch_target} 必须在 [1, max_num_seqs={cfg.max_num_seqs}] 内")
+    # S3（D-19）：预算与引擎闸门是两件事，但预算不能超闸门，否则一批被拆成两个 step
+    if man.policy == "budget" and not man.token_budget_specified:
+        problems.append(
+            "policy=budget 必须在 manifest.policy_config 里写明 token_budget"
+            "（不写就取引擎上限 16,384，等于预算不成为约束）")
+    if man.token_budget is not None:
+        if man.token_budget <= 0:
+            problems.append(f"token_budget 必须为正：{man.token_budget}")
+        elif man.token_budget > cfg.max_num_batched_tokens:
+            problems.append(
+                f"token_budget={man.token_budget} 超过 {man.service_config} 的 "
+                f"max_num_batched_tokens={cfg.max_num_batched_tokens}："
+                f"一批会被引擎拆成多个 step，G2 边界失效")
     # S2 起组批策略由服务配置决定：两边不一致说明标签与实物不是一回事，
     # 会让"policy=fcfs 的 run"实际跑成 passthrough，是最难发现的一类造假。
     cfg_policy = getattr(cfg, "policy", "passthrough")
@@ -209,7 +242,9 @@ def port_free(port: int) -> bool:
 
 def start_service(cfg_path: str, port: int, log_path: Path,
                   max_wait_ms: float | None = None,
-                  starvation_n: int | None = None) -> subprocess.Popen:
+                  starvation_n: int | None = None,
+                  batch_target: int | None = None,
+                  token_budget: int | None = None) -> subprocess.Popen:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     fp = log_path.open("w", encoding="utf-8")
     env = {**os.environ, "PYTHONPATH": str(REPO / "src"), "PYTHONUNBUFFERED": "1"}
@@ -221,6 +256,10 @@ def start_service(cfg_path: str, port: int, log_path: Path,
         cmd += ["--max-wait-ms", repr(float(max_wait_ms))]
     if starvation_n is not None:
         cmd += ["--starvation-n", str(int(starvation_n))]
+    if batch_target is not None:
+        cmd += ["--batch-target", str(int(batch_target))]
+    if token_budget is not None:
+        cmd += ["--token-budget", str(int(token_budget))]
     proc = subprocess.Popen(
         cmd,
         cwd=str(REPO), env=env, stdout=fp, stderr=subprocess.STDOUT,
@@ -460,11 +499,13 @@ def known_gaps(man: Manifest, summary: dict[str, Any]) -> list[str]:
         policy_gap = ("policy=passthrough：服务层不组批，batches 表为空；"
                       "本 run 只用作 S1 闭环回归，不是实验数据")
     elif b.get("n_batches"):
+        svc = summary.get("service") or {}
         policy_gap = (
             f"policy={man.policy}：{b['n_batches']} 个批次，批大小 "
             f"{b['size']['min']}–{b['size']['max']}（均值 {b['size']['mean']}），"
             f"填充率 {b['fill_ratio']}（均值 / max_num_seqs={b.get('max_num_seqs')}）；"
-            "本阶段无 max_wait 定时器与 token 预算装箱，批大小由到达率决定")
+            f"batch_target={svc.get('batch_target')}、token_budget={svc.get('token_budget')}、"
+            f"max_wait={svc.get('max_wait_ms')} ms；批大小由空槽释放同步性与这三个参数共同决定")
     else:
         policy_gap = f"policy={man.policy}：库里没有批次行（服务端 batches.jsonl 缺失？）"
 
@@ -606,6 +647,10 @@ def run_once(man: Manifest, *, db_path: Path, skip_guard: bool = False,
                              max_wait_ms=(man.max_wait_ms
                                           if man.policy != "passthrough" else None),
                              starvation_n=(man.starvation_n
+                                           if man.policy == "budget" else None),
+                             batch_target=(man.batch_target
+                                           if man.policy != "passthrough" else None),
+                             token_budget=(man.token_budget
                                            if man.policy == "budget" else None))
         print(f"[service] pid={proc.pid} 启动中，日志 {log_path}", flush=True)
         health = wait_ready(base_url, proc, log_path)
@@ -658,6 +703,10 @@ def run_once(man: Manifest, *, db_path: Path, skip_guard: bool = False,
                 "kv_cache_memory_bytes": cfg.kv_cache_memory_bytes,
                 "policy": cfg.policy,
                 "max_wait_ms": man.max_wait_ms,
+                # S3：攒批目标与预算必须和 summary 一起留档——批大小是它们的直接函数，
+                # 不记下来事后无法解释"这批为什么是 8 条"
+                "batch_target": cfg.batch_target,
+                "token_budget": cfg.token_budget or cfg.max_num_batched_tokens,
                 # 测量仪器的设置要和数据一起留档：换了自旋窗口，client_lag 就不可比了
                 "loadgen": {"spin_us": loop.spin_us, "max_in_flight": man.max_in_flight},
                 "starvation_n": man.starvation_n if man.policy == "budget" else None,

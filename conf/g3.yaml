@@ -1,0 +1,77 @@
+# conf/g3.yaml — G3 判据与统计口径（预注册，AGENT.md B.10）
+#
+# 规则：本文件必须在**跑任何 m-* 实验数据之前** commit。之后只允许新增版本
+# （g3_v2.yaml），不许原地修改。理由同 slo.yaml：防止"跑完数据再调判据"。
+#
+# 为什么单独开一个文件而不写进 slo.yaml：
+#   slo.yaml 是 S0/S1 的物证（v1 已被 n-s101 等 run 引用），按 B.10 只能新增版本；
+#   而 G3 是 S3 的门禁，判据里带 bootstrap 重采样次数、块长这类实现细节，
+#   混进 slo.yaml 会让"SLO 目标"与"门禁统计方法"互相牵制。分开更干净。
+#
+# 本文件只钉**判据与口径**。正式三档到达率与各 run 的策略参数写在
+# conf/runs/<run_id>.yaml 里（每份 manifest 在跑之前单独 commit，就是它自己的预注册）。
+
+version: 1
+created_at: "2026-12-09"
+preregistered: true
+
+# ---------------------------------------------------------------- 判据本身
+# PLAN §4 G3 原文：至少一条件两策略 P95 TTFT 差 > 20% 且 CI 不重叠。
+criterion:
+  metric: ttft_ms.p95
+  # 同一条件 = 同一 prompt_mix + 同一 arrival_rate_rps + 同一 seed
+  condition_keys: [prompt_mix, arrival_rate_rps, seed]
+  # 长短必须分列报（PLAN §7）：mixed 档按 prompt_class 拆，短档只看 short
+  class_split: true
+  min_relative_diff_pct: 20
+  require_ci_disjoint: true
+  # 分母口径（B.9）：rejected / timeout / still_queued 分列，不许并入 success
+  report_counts: [submitted, success, rejected, timeout, still_queued]
+
+# ---------------------------------------------------------------- CI 口径
+# 为什么不是"跨 run 的 CI"：S3 矩阵是单 seed（PLAN §6），每个条件只有一个 run，
+# 跨 run 的抽样方差根本不存在（不是样本少，是没有第二个样本）。
+# 所以 CI 只能来自**单 run 内请求之间的重采样**。
+ci:
+  method: block_bootstrap
+  resamples: 1000
+  alpha: 0.05                 # 报 95% 区间，取 percentile 法
+  percentile: [2.5, 97.5]
+  # 块长 = 一个批周期。请求之间不是独立的：同一批共享 processing_start 与
+  # 批内最长请求的尾效应，iid 重采样会把区间做窄（低估不确定性）。
+  block_length:
+    rule: one_batch_period
+    definition: "该 run 的 batches.submit_ns 相邻间隔的中位数（秒）× 该 run 的到达率"
+    fallback: "批次不足 30 个时退回 iid bootstrap，并在报告里标注"
+  # 只在稳态窗口内算：[load_t0 + discard_start_s, ∞)，与 PLAN §7 一致
+  window: steady_state_only
+  # 关键限制：λ > 容量的点 TTFT 非平稳（队列线性增长），P95 随观测时长漂移，
+  # 此时 bootstrap 区间没有统计意义。这类点只报"发散"，不参与 G3 判定。
+  stationarity_check: "该窗口内 ttft 的 Spearman(时间, ttft) 不显著（|rho| < 0.3）"
+
+# ---------------------------------------------------------------- 判定流程
+decision:
+  - step: 对每个 (prompt_mix, arrival_rate) 条件，比较 fcfs 与 budget 的 ttft_ms.p95
+  - step: 若两版都通过 stationarity_check 且相对差 > 20% 且 CI 不重叠 -> G3 PASS
+  - step: 若某条件只有一版平稳、另一版发散 -> 判"容量不同"，记入结论但不作 G3 通过依据
+  - step: 全部条件都不满足 -> G3 FAIL，原因必须写进 S3 报告（不许改判据凑结论）
+
+# ---------------------------------------------------------------- 实验设计（S3 定档）
+design:
+  # 三档到达率的正式值待 pilot 实测两版容量后写入 12 份 manifest；
+  # 选点规则预先钉死，避免"看结果挑点"：
+  rates_rule:
+    low: "0.4 × min(容量_fcfs, 容量_budget)"
+    mid: "0.8 × 容量_budget"        # 两版都平稳、但 budget 已明显排队
+    high: "1.15 × 容量_fcfs"        # 越过 fcfs 容量，看发散
+  batch_target: 8                   # ADR 0004 D-18
+  token_budget: 2048                # ADR 0004 D-19（budget 臂；fcfs 臂不看它）
+  duration_s: 90                    # ADR 0004 D-21
+  discard_start_s_rule: "ceil(max_num_seqs / arrival_rate_rps)"   # 15/λ：2→8、5→3、7→3
+  seed: 101
+
+# ---------------------------------------------------------------- 已知的判定风险
+known_risks:
+  - "short 档 8×202=1,616 token < 2,048，预算仍咬不住：short 组预计无分离，如实报"
+  - "batch_target 会压低有效并发（在飞数在 15→7 之间摆动），三档必须 pilot 重标"
+  - "单 seed：G3 只证明'这个条件下两版可分'，不外推到别的 seed（S7 holdout 才验外推）"

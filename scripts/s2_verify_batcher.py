@@ -358,6 +358,91 @@ async def _collect_meta(sink: list[Any], meta: Any) -> None:
     sink.append(meta)
 
 
+async def t_batch_target() -> None:
+    """S3 攒批：batch_target>1 时必须等够 N 个空槽才发车（ADR 0004 D-18）。
+
+    这条是 S3 的命门：空槽是一个个释放的，不等就只能发 1–3 条，
+    token 预算永远咬不住，fcfs 与 budget 就是同一台机器（S2 §4.5）。
+    """
+
+    def mk(cap: int, target: int, n_seed: int) -> BarrierBatcher:
+        q: asyncio.Queue = asyncio.Queue()
+        for r in make_recs(n_seed):
+            q.put_nowait(r)
+        return BarrierBatcher(engine=FakeEngine(), admit_q=q, max_num_seqs=cap,
+                              spawn=lambda r, c: asyncio.sleep(0), batch_target=target,
+                              log=lambda *_: None)
+
+    # 1) 默认 1 = S2 行为：空槽全空时取满空槽（不许被攒批悄悄改掉）
+    b = mk(cap=5, target=1, n_seed=10)
+    got = await asyncio.wait_for(b._collect(), timeout=0.5)
+    check("batch_target=1 仍是 S2 行为（cap5 取 5）", len(got) == 5, f"{len(got)} 条")
+
+    # 2) target=8、15 个空槽 -> 只取 8，多出来的留在队列
+    b = mk(cap=15, target=8, n_seed=12)
+    got = await asyncio.wait_for(b._collect(), timeout=0.5)
+    check("batch_target=8 时只取 8 条（不是取满 15）", len(got) == 8, f"{len(got)} 条")
+    check("多出来的 4 条留在准入队列（没被吞）", b.admit_q.qsize() == 4,
+          f"剩 {b.admit_q.qsize()} 条")
+
+    # 3) 空槽不够时阻塞等槽，不拿小批凑数
+    b = mk(cap=15, target=8, n_seed=12)
+    b._inflight_n = 10          # free = 5 < 8
+    task = asyncio.create_task(b._collect())
+    await asyncio.sleep(0.05)
+    check("空槽 5 < target 8 时阻塞（不拿 5 条凑一批）", not task.done())
+    b._inflight_n = 7           # free = 8
+    b._slot_free.set()
+    got = await asyncio.wait_for(task, timeout=0.5)
+    check("腾到 8 个空槽后一次取 8 条", len(got) == 8, f"{len(got)} 条")
+
+    # 4) target 超过 max_num_seqs 直接拒绝（否则永远等不到，组批器静默死等）
+    try:
+        mk(cap=5, target=8, n_seed=1)
+    except ValueError:
+        check("batch_target > max_num_seqs 直接拒绝（否则永久阻塞）", True)
+    else:
+        check("batch_target > max_num_seqs 直接拒绝（否则永久阻塞）", False)
+
+    # 5) 生效值进账本（否则事后无法解释这批为什么是 8 条）
+    b = mk(cap=15, target=8, n_seed=8)
+    seen: list[Any] = []
+    b.on_batch = lambda m: _collect_meta(seen, m)
+    await b._submit_barrier(await b._collect())
+    check("生效的 batch_target 记进批次账本", seen[0].timing.get("batch_target_cfg") == 8,
+          str(seen[0].timing.get("batch_target_cfg")))
+
+
+async def t_budget_decoupled() -> None:
+    """S3：预算从引擎闸门解耦到组批器（ADR 0004 D-19）。
+
+    解耦前 budget 的预算恒等于引擎 max_num_batched_tokens（16,384），
+    所以它永远咬不住；解耦后才能"引擎仍 16,384、组批器按 2,048 装箱"，
+    既不破 G2 的单 step 边界，也不新开实验组。
+    """
+
+    def mk(policy: str, budget: int, n: int = 4, tokens: int = 650, limit: int = 8):
+        b = BarrierBatcher(engine=FakeEngine(), admit_q=asyncio.Queue(),
+                           max_num_seqs=15, spawn=lambda r, c: asyncio.sleep(0),
+                           policy=policy, token_budget=budget, log=lambda *_: None)
+        cands = [(FakeRec(request_id=f"{policy}{i}", prompt_tokens=tokens), 0)
+                 for i in range(n)]
+        return b._pack(cands, limit)
+
+    chosen_b, left_b, info = mk("budget", 2048)
+    check("budget=2048 装 3 条 ×650=1950，第 4 条退回",
+          len(chosen_b) == 3 and info["used_tokens"] == 1950,
+          f"{len(chosen_b)} 条 used={info['used_tokens']}")
+    check("退回的那条累加跳过计数", len(left_b) == 1 and left_b[0][1] == 1,
+          str([(r.prompt_tokens, s) for r, s in left_b]))
+    chosen_f, left_f, _ = mk("fcfs", 2048)
+    check("同样候选 fcfs 取满 4 条（预算对它不生效）",
+          len(chosen_f) == 4 and not left_f, f"{len(chosen_f)} 条")
+    check("同一批候选上两版批大小不同（S3 要的分离就来自这里）",
+          len(chosen_b) != len(chosen_f),
+          f"budget {len(chosen_b)} vs fcfs {len(chosen_f)}")
+
+
 async def t_ids_monotonic() -> None:
     q: asyncio.Queue = asyncio.Queue()
     eng = FakeEngine()
@@ -428,6 +513,8 @@ async def main() -> int:
     await t_meta()
     await t_max_wait()
     await t_budget_pack()
+    await t_batch_target()
+    await t_budget_decoupled()
     await t_ids_monotonic()
     await t_passthrough()
     await t_pause_degraded()

@@ -91,6 +91,7 @@ class BarrierBatcher:
         max_wait_ms: float = 0.0,
         token_budget: int | None = None,
         starvation_n: int = 3,
+        batch_target: int = 1,
         on_batch: Callable[[BatchMeta], Awaitable[None]] | None = None,
         log: Callable[[str], None] = print,
     ) -> None:
@@ -98,6 +99,14 @@ class BarrierBatcher:
             raise ValueError(f"未知 policy {policy!r}，只支持 {POLICIES}")
         if max_wait_ms < 0:
             raise ValueError(f"max_wait_ms 不能为负：{max_wait_ms}")
+        # S3 攒批目标。1 = S2 行为（有空槽就发），>1 = 等够 N 个空槽才发车。
+        # 上限必须 ≤ max_num_seqs，否则永远等不到 N 个空槽 → 组批器死等（不报错、不超时）。
+        if batch_target < 1:
+            raise ValueError(f"batch_target 必须 ≥ 1：{batch_target}")
+        if batch_target > max_num_seqs:
+            raise ValueError(
+                f"batch_target={batch_target} 超过 max_num_seqs={max_num_seqs}："
+                f"空槽数永远到不了，组批器会永久阻塞")
         if policy == "budget" and not token_budget:
             raise ValueError("policy=budget 必须给 token_budget（装箱没有预算就没有意义）")
         if starvation_n < 1:
@@ -110,6 +119,7 @@ class BarrierBatcher:
         self.max_wait_ms = max_wait_ms
         self.token_budget = token_budget
         self.starvation_n = starvation_n
+        self.batch_target = batch_target
         # 被装箱退回的请求（带"已被跳过几次"），下一个批优先试它们
         self._pending: deque[tuple[Any, int]] = deque()
         self._last_pack: dict[str, Any] = {}
@@ -150,11 +160,22 @@ class BarrierBatcher:
           - 队列**空了**才睡，最多睡到 deadline；期间来一条收一条。
         所以 max_wait 是"批未满时最多额外等多久"，不是"每条请求固定等多久"。
         它直接换成了延迟：`queue_wait` 会因此上一个台阶，必须如实报。
+
+        `batch_target` 的语义（S3 起，ADR 0004 D-18）：
+          - 1（默认）= S2 行为：有空槽就发车，批大小 = 那一刻的空槽数；
+          - >1 = **等够 N 个空槽**才发车。空槽是上一批完成时一个个腾出来的，
+            不等就只能发 1–3 条（S2 §4.5 的不动点），`max_wait` 救不了它——
+            饱和时限制来自空槽而不是队列长度。
+          代价是并发在 `[max_num_seqs−N, max_num_seqs]` 之间摆动、均值低于上限，
+          容量会掉（pilot 必须实测）。这是"用并发换批大小"，不是免费的。
         """
-        while self.free_slots() <= 0:
+        # batch_target>1 时要求至少 N 个空槽；=1 时退化为"有 1 个空槽就发"（S2 原行为）
+        need = self.batch_target if self.batch_target > 1 else 1
+        while self.free_slots() < need:
             self._slot_free.clear()
             await self._slot_free.wait()
-        limit = self.free_slots()
+        limit = (min(self.free_slots(), self.batch_target)
+                 if self.batch_target > 1 else self.free_slots())
 
         cands: list[tuple[Any, int]] = []
         while self._pending and len(cands) < limit:
@@ -300,6 +321,7 @@ class BarrierBatcher:
         oldest = max(range(len(batch)), key=lambda i: waits[i])
         # 把生效的策略参数与装箱结果记进账本：不然事后无法判断"这批为什么这么小"
         detail = {**detail, "max_wait_ms_cfg": self.max_wait_ms,
+                  "batch_target_cfg": self.batch_target,
                   "policy": self.policy, **self._last_pack}
         return BatchMeta(
             batch_id=batch_id,
