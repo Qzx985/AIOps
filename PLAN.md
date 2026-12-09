@@ -2,7 +2,7 @@
 
 > 这份文件管**计划与进度**；`AGENT.md` 管**规则**。两者冲突时规则优先。
 > 用法：新开一个会话做开发，让它先读这两个文件，再看 §9 进度日志最后一行，就知道该接哪里。
-> 当前阶段的详细交接见 `docs/handoff/S2-handoff.md`（S1 的见 `docs/reports/S0-stage-report.md` 体例）。
+> 当前阶段的详细交接见 `docs/handoff/S2-handoff.md`；已完成阶段的报告见 `docs/reports/S0-stage-report.md`、`docs/reports/S1-stage-report.md`。
 
 **当前状态**：`S1 完成（8/8）` ｜ 最近更新 2026-12-09 ｜ 阶段 S2 / **G1 已通过**（tag `g1`）
 
