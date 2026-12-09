@@ -124,7 +124,7 @@
 - [x] barrier 提交到 vLLM（pause_fast：gather 已证伪，见 §9 12-09 行）
 - [x] batch ledger 落库（batches 205 行 + requests.batch_id 全 join）
 - [x] 批次边界对齐验证脚本（`scripts/s2_check_boundary.py`，trace 版与库版双路）
-- [ ] FCFS 组批器（自由槽位已实现，`max_wait` 未接）
+- [x] FCFS 组批器（自由槽位派发 + `max_wait` 定时器；`policy_config.max_wait_ms` 预注册）
 - [ ] token 预算组批器（装箱 + 防长请求饿死）
 
 ### S3 主实验
@@ -262,6 +262,8 @@ D:\AIOps\
 | 12-09 | S1 | 清单 5–7 完成：`make replay` 比对 `46ce2dd7…` **REPLAY OK**；`scripts/s1_lag_probe.py` 0.5 rps × 60 s 测四种自旋（n=34）：纯 sleep p99 7.33 / spin1 4.02 / spin5 2.34 / **spin10 0.074 ms** → 归因为 `asyncio.sleep` 最多晚醒 ~7 ms，自旋窗口小于过冲量时完全无效，默认改 10 ms（ADR 0002 D-15）。`scripts/s1_accept.py` + `make accept` 固化 G1 十条判据 → **10/10 PASS**。另加 `--resummary`：从库重算历史 summary（n-s101 重算后数字一字未变，仅新增 window 块） | **G1 通过** | `g1` | **S2 从 `docs/handoff/S2-handoff.md` 开始**（组批两版 + G2 边界对齐；开工前先跑 `make test/replay/accept`） |
 | 12-09 | S2 | **探针先证伪了交接单 §5 的 gather 方案**：15 条 gather 提交 12 次只有 1 次落进同一 step，其余拆成 [8,7] [9,6] [12,3] [14,1]，晚到 2–4 条 prefill 晚 12–14 ms；根因是 `EngineCore._process_input_queue` 收到第一条就退出阻塞等待、只排空那一刻队列里的消息就 step。改用 `pause_generation(mode=keep)` 冻调度 → add 整批 → resume，极差恒 0.000 ms（7/8 批）；绕开公开封装里固定 20 ms 的 sleep，开销 21.0→1.1–1.6 ms/批。**顺带查出 KV 池同配置两次跑 20,992 vs 5,120 token（4 倍）**，长批被拆 4 波、极差 6.8 s，故新增 `conf/service/pinned-kv.yaml` 钉到 3,095,396,352 B（328 blocks = 20,992） | G2 未过（第 1 步进行中） | — | 定派发模型 |
 | 12-09 | S2 | 第 1 步 + 第 4 步完成：准入队列 + barrier 提交（自检 29/29），smoke1（严格串行）G2 39/39 但 TTFT p95 **1841 ms**；改自由槽位后 smoke2 G2 **207/207**、极差全 0.000 ms、TTFT p95 **167 ms**（SLO PASS）。smoke3 验 ledger 落库：205 批、212 条全 join、孤儿批 0、`s2_check_boundary --run-id` 205/205 PASS。**两个待解决**：①批大小均值 1.03（fill_ratio 0.069）——3.5 rps 在最终配置下远未饱和，没有 max_wait 就没有可凑的批；②D-13 的 0.5/3.5/4.0 是 S0 旧配置标定，需在最终配置下重标 | G2 未过（待重标到达率 + max_wait） | — | 重标容量 → max_wait → budget |
+| 12-09 | S2 | 第 5 项完成：FCFS 组批器接上 max_wait（自检 37/37）。smoke4（W=50 ms）对照 smoke3（W=0）：批数 205→181、均值 1.03→1.17、fill 0.069→0.078、`max_wait_ms` p50 0.08→50.5（定时器签名）；代价是 `queue_wait` p50 42.9→91.1、TTFT p95 184.8→**238.8 ms**（SLO 只剩 11 ms 余量），prefill 未变（77.6→79.3，屏障仍干净）。G2 库里判 181/181 PASS、极差全 0.000 ms。warmup 改填一批后 5 s 窗口仍成立（p95 278.6→238.8、p99 820.8→285.1，8 s 不再改善）。**查出两个真问题**：①`make accept` 的 `latest_finished` 按 `started_ns` 排序，而那是 perf_counter_ns（per-VM 单调钟），WSL VM 重启会归零——库里出现 smoke2=467 s / smoke3=71.7 s 的倒挂，导致它一直在验旧 run；改按 rowid 排序后才发现smoke4 的 `client_lag` P99 **5.347 ms** 越过 G1-2 的 5 ms 线（3/212 条，max 9.796）。②那 3 条的落点在四个 fcfs run 里逐条重合（t=7.96/34.59 s…）、max 恒 ≈9.79 ms≈自旋窗口，passthrough 为 0——推断是 sleep 过冲超过 10 ms 自旋窗（D-15 记录过的失效模式），**未单独立项验证** | G2 未过（差 token 预算版 + 到达率重标） | — | 重标容量 → budget 装箱 |
+
 
 > 每次收工追加一行。跨会话接手时，只看本表最后一行 + §5 未勾选的项。
 

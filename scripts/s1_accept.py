@@ -46,8 +46,19 @@ def check(name: str, ok: bool, detail: str = "") -> None:
 
 
 def latest_finished(store: obsdb.ObsDB) -> str | None:
+    """最近一次入库的 finished run。
+
+    **不能按 `started_ns` 排序**（2026-12-09 实测踩到）：那是 `perf_counter_ns()`，
+    在 Linux 上是 CLOCK_MONOTONIC，**按 VM 生命周期走**。WSL 的 VM 在两次 run 之间
+    可能被回收重启，单调钟归零——库里就出现 smoke2=467.3 s、smoke3=71.7 s（后者
+    实际更晚）这种倒挂。按它排序会让 `make accept` 悄悄验收一个很久以前的 run，
+    而输出看起来一切正常（本次它验的是 s2-smoke2 而不是刚跑完的 s2-smoke4）。
+
+    rowid 是 SQLite 的插入顺序，与"哪个 run 后写进库"严格一致，不受任何钟影响。
+    B.6 要求的是"单次 run 内的时刻用单调钟"，跨 run 排序从来不在它的保证范围内。
+    """
     row = store.conn.execute(
-        "SELECT run_id FROM runs WHERE status='finished' ORDER BY started_ns DESC LIMIT 1"
+        "SELECT run_id FROM runs WHERE status='finished' ORDER BY rowid DESC LIMIT 1"
     ).fetchone()
     return None if row is None else str(row["run_id"])
 
