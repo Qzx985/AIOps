@@ -20,7 +20,8 @@
 
 from __future__ import annotations
 
-from typing import Any
+import math
+from typing import Any, Sequence
 
 # 五个时间点的规范名字与落盘字段名
 POINTS = ("arrived", "enqueued", "processing_start", "first_token", "finish")
@@ -43,6 +44,20 @@ def client_lag_ms(planned_ns: int | None, sent_ns: int | None) -> float | None:
     if planned_ns is None or sent_ns is None:
         return None
     return _ms(sent_ns - planned_ns)
+
+
+def pct(values: Sequence[float], q: float) -> float | None:
+    """最近秩法分位数（向上取秩，不插值）。
+
+    为什么不用线性插值：样本少时插值会造出一个"并没有任何请求达到"的数字，
+    报告里写 p99=198.7 却找不到那条 198.7 ms 的请求，等于不可追。
+    最近秩法至少保证返回的值来自某一条真实请求。
+    """
+    if not values:
+        return None
+    s = sorted(values)
+    k = max(0, min(len(s) - 1, math.ceil(q * len(s)) - 1))
+    return s[k]
 
 
 def derive(rec: dict[str, Any]) -> dict[str, Any]:

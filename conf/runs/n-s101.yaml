@@ -1,0 +1,27 @@
+# conf/runs/n-s101.yaml — 正常流量基线（S1 端到端闭环验证）
+#
+# 规则（AGENT.md B.5）：一 run 一 manifest；改任何一项 = 新 run_id。
+# 本 run 的目的只是验证「一条命令起停 + 五段真实落库 + 同 seed 可重放」，
+# 不是 S3 的实验数据：policy 仍是 passthrough（服务层不组批）。
+
+run_id: n-s101
+policy: passthrough          # S1 直通；S2 起换 fcfs / budget
+seed: 101
+
+workload:
+  prompt_mix: short          # short / mixed / long
+  arrival_rate_rps: 3.5      # mid 档：S0 实测的"排队出现前最高档"（D-13）
+  duration_s: 60
+  max_tokens: 64
+  max_in_flight: 64          # 负载器在飞上限；打满记 client_overflow，不进分母
+  long_ratio: 0.5            # 仅 mixed 档生效
+
+service_config: conf/service/default.yaml
+
+# 下面两项与 conf/service/default.yaml / 实际导入的 vllm 版本比对，不一致即拒绝开跑
+model_revision: b968826d9c46dd6066d109eabc6255188de91218
+engine: vllm 0.34.0
+
+notes: |
+  S1 闭环验证：3.5 rps × 60 s，200 token 输入 / 64 token 输出，贪心解码。
+  用于 G1 的三条判据（同 seed hash、client_lag P99、一条命令起停）。

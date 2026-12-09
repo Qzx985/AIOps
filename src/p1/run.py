@@ -1,0 +1,513 @@
+"""一条命令跑一个 run：起服务 → warmup → 按 manifest 发车 → 落库 → 收尾。
+
+为什么要它自己起停服务，而不是要求人手开一个终端跑 uvicorn：
+G1 的第三条判据是「一条命令起停」。任何一步要靠人手补，这条就不成立。
+而且服务启动失败（OOM、端口占用、编译缓存坏）必须在这一条命令里暴露，
+不能等到人发现 /healthz 连不上再回头翻日志。
+
+命门都在这里，按顺序：
+  1. manifest 严格校验（未知键直接报错，防拼错静默）
+  2. conf/ 必须干净（AGENT.md B.11）——`git status --porcelain conf/` 必须为空，
+     连未跟踪文件也算脏：一个没入库的 manifest 等于没有预注册物证
+  3. provenance 进库（commit + conf 哈希 + 脏标记）
+  4. 起服务并等 /healthz，失败时把服务日志尾巴打出来
+  5. warmup 单独一轮，标记 is_warmup=1，默认查询看不到它（ADR 0001 D-10）
+  6. 发车 → 停服务 → 整批入库 → 关 run
+  7. summary 从**库里**重算（B.7），不从内存里的结果对象写
+
+异常路径：已经 start_run 过就 finish_run(status='aborted')，不留 running 僵尸。
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import httpx
+import yaml
+
+from p1.loadgen import open as lg
+from p1.metrics import timing
+from p1.observe import db as obsdb
+from p1.observe.writer import build_run_spec, provenance, request_row
+
+REPO = obsdb.REPO_ROOT
+DEFAULT_DB = obsdb.DEFAULT_DB_PATH
+RESULTS = REPO / "results"
+WARMUP_N = 1
+WARMUP_MAX_TOKENS = 8
+READY_TIMEOUT_S = 240.0
+
+MANIFEST_KEYS = {
+    "run_id", "policy", "seed", "workload", "service_config",
+    "model_revision", "engine", "notes",
+}
+WORKLOAD_KEYS = {
+    "prompt_mix", "arrival_rate_rps", "duration_s", "max_tokens",
+    "max_in_flight", "long_ratio",
+}
+
+
+@dataclass
+class Manifest:
+    run_id: str
+    policy: str
+    seed: int
+    prompt_mix: str
+    arrival_rate_rps: float
+    duration_s: float
+    max_tokens: int
+    max_in_flight: int
+    long_ratio: float
+    service_config: str
+    model_revision: str
+    engine: str
+    notes: str
+    path: Path
+
+    @classmethod
+    def load(cls, path: str | Path) -> "Manifest":
+        p = Path(path)
+        if not p.is_absolute():
+            p = REPO / p
+        raw = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+        unknown = set(raw) - MANIFEST_KEYS
+        if unknown:
+            raise ValueError(f"manifest 有未知键 {sorted(unknown)}（{p}）")
+        wl = raw.get("workload") or {}
+        unknown_wl = set(wl) - WORKLOAD_KEYS
+        if unknown_wl:
+            raise ValueError(f"manifest.workload 有未知键 {sorted(unknown_wl)}（{p}）")
+        missing = {"run_id", "policy", "seed", "workload"} - set(raw)
+        if missing:
+            raise ValueError(f"manifest 缺必填项 {sorted(missing)}（{p}）")
+        for k in ("prompt_mix", "arrival_rate_rps", "duration_s", "max_tokens",
+                  "max_in_flight"):
+            if k not in wl:
+                raise ValueError(f"manifest.workload 缺 {k}（{p}）")
+        return cls(
+            run_id=str(raw["run_id"]),
+            policy=str(raw["policy"]),
+            seed=int(raw["seed"]),
+            prompt_mix=str(wl["prompt_mix"]),
+            arrival_rate_rps=float(wl["arrival_rate_rps"]),
+            duration_s=float(wl["duration_s"]),
+            max_tokens=int(wl["max_tokens"]),
+            max_in_flight=int(wl["max_in_flight"]),
+            long_ratio=float(wl.get("long_ratio", 0.5)),
+            service_config=str(raw.get("service_config", "conf/service/default.yaml")),
+            model_revision=str(raw.get("model_revision", "")),
+            engine=str(raw.get("engine", "")),
+            notes=str(raw.get("notes", "")),
+            path=p,
+        )
+
+
+# ============================================================================
+# 前置闸门
+# ============================================================================
+
+
+def conf_dirty_files() -> list[str]:
+    """conf/ 下任何未提交/未跟踪的改动。空表示干净。"""
+    out = subprocess.run(
+        ["git", "-C", str(REPO), "status", "--porcelain", "--", "conf/"],
+        check=True, capture_output=True, text=True, encoding="utf-8",
+    )
+    return [ln for ln in out.stdout.splitlines() if ln.strip()]
+
+
+def check_env(man: Manifest) -> dict[str, Any]:
+    """manifest 与 conf / 实际引擎版本的一致性。不一致就是新实验组（A.3）。"""
+    from p1.service.config import ServiceConfig
+
+    cfg = ServiceConfig.load(man.service_config)
+    problems = []
+    if man.model_revision and cfg.model_revision != man.model_revision:
+        problems.append(
+            f"manifest.model_revision={man.model_revision} 与 "
+            f"{man.service_config}={cfg.model_revision} 不一致")
+    if man.engine:
+        actual = _engine_version()
+        if actual.lower().replace(" ", "") != man.engine.lower().replace(" ", ""):
+            problems.append(f"manifest.engine={man.engine} 与实际 {actual} 不一致")
+    if man.policy not in ("passthrough", "fcfs", "budget"):
+        problems.append(f"未知 policy {man.policy}")
+    if problems:
+        raise RuntimeError("；".join(problems))
+    return {"service_config": cfg, "engine_version": _engine_version()}
+
+
+def _engine_version() -> str:
+    try:
+        import vllm
+
+        return f"vllm {vllm.__version__}"
+    except Exception:  # noqa: BLE001
+        return "unknown"
+
+
+def port_free(port: int) -> bool:
+    with socket.socket() as s:
+        try:
+            s.bind(("127.0.0.1", port))
+        except OSError:
+            return False
+    return True
+
+
+# ============================================================================
+# 服务进程
+# ============================================================================
+
+
+def start_service(cfg_path: str, port: int, log_path: Path) -> subprocess.Popen:
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    fp = log_path.open("w", encoding="utf-8")
+    env = {**os.environ, "PYTHONPATH": str(REPO / "src"), "PYTHONUNBUFFERED": "1"}
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "p1.service.app",
+         "--config", cfg_path, "--port", str(port)],
+        cwd=str(REPO), env=env, stdout=fp, stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    proc._log_fp = fp  # type: ignore[attr-defined]  保持引用，退出时关
+    return proc
+
+
+def wait_ready(base_url: str, proc: subprocess.Popen, log_path: Path,
+               timeout_s: float = READY_TIMEOUT_S) -> dict[str, Any]:
+    t0 = time.time()
+    last = ""
+    while time.time() - t0 < timeout_s:
+        if proc.poll() is not None:
+            raise RuntimeError(
+                f"服务进程提前退出（code={proc.returncode}）。日志尾巴：\n{_tail(log_path)}")
+        try:
+            r = httpx.get(f"{base_url}/healthz", timeout=2.0)
+            if r.status_code == 200 and r.json().get("ready"):
+                return r.json()
+            last = r.text[:200]
+        except Exception as e:  # noqa: BLE001
+            last = f"{type(e).__name__}: {e}"
+        time.sleep(0.5)
+    raise RuntimeError(f"服务 {timeout_s:.0f}s 内未就绪。最后状态：{last}\n"
+                       f"日志尾巴：\n{_tail(log_path)}")
+
+
+def _tail(p: Path, n: int = 40) -> str:
+    try:
+        lines = p.read_text(encoding="utf-8", errors="ignore").splitlines()
+        return "\n".join(lines[-n:])
+    except Exception:  # noqa: BLE001
+        return "<读不到日志>"
+
+
+def stop_service(proc: subprocess.Popen, timeout_s: float = 30.0) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+    except Exception:  # noqa: BLE001
+        proc.terminate()
+    try:
+        proc.wait(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except Exception:  # noqa: BLE001
+            proc.kill()
+        proc.wait(timeout=10)
+    fp = getattr(proc, "_log_fp", None)
+    if fp is not None:
+        fp.close()
+
+
+# ============================================================================
+# 汇总（一律从库里重算）
+# ============================================================================
+
+
+def _stats(values: list[float]) -> dict[str, Any]:
+    return {
+        "n": len(values),
+        "p50": timing.pct(values, 0.50),
+        "p95": timing.pct(values, 0.95),
+        "p99": timing.pct(values, 0.99),
+        "max": max(values) if values else None,
+    }
+
+
+def summarise(store: obsdb.ObsDB, run_id: str, *, plan: lg.Plan,
+              manifest_sha: str, service_info: dict[str, Any]) -> dict[str, Any]:
+    rows = store.raw_requests(run_id)           # 默认剔除 warmup
+    counts: dict[str, int] = {}
+    for r in rows:
+        counts[r["status"]] = counts.get(r["status"], 0) + 1
+    submitted = sum(v for k, v in counts.items() if k != "client_overflow")
+    success = counts.get("success", 0)
+
+    by_class: dict[str, list[dict[str, Any]]] = {"short": [], "long": []}
+    lags: list[float] = []
+    engine_qw: list[float] = []
+    for r in rows:
+        derived = timing.derive(dict(r))
+        by_class[r["prompt_class"]].append(derived)
+        if derived["client_lag_ms"] is not None:
+            lags.append(derived["client_lag_ms"])
+        if r["engine_metrics_json"]:
+            em = json.loads(r["engine_metrics_json"])
+            seg = timing.engine_segments(em, r["arrived_ns"])
+            if seg.get("queue_wait_ms") is not None:
+                engine_qw.append(seg["queue_wait_ms"])
+
+    def series(recs: list[dict[str, Any]], key: str) -> list[float]:
+        return [float(x[key]) for x in recs if x.get(key) is not None]
+
+    blocks = {}
+    for cls, recs in by_class.items():
+        blocks[cls] = {
+            "ttft_ms": _stats(series(recs, "ttft_ms")),
+            "prefill_ms": _stats(series(recs, "prefill_ms")),
+            "queue_wait_ms": _stats(series(recs, "queue_wait_ms")),
+            "decode_rate_tok_s": _stats(series(recs, "decode_rate_tok_s")),
+        }
+
+    run = store.conn.execute(
+        "SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+    slo = yaml.safe_load((REPO / "conf/slo.yaml").read_text(encoding="utf-8"))
+    target = float(slo["slo"]["short_p95_ttft_ms"])
+    p95 = blocks["short"]["ttft_ms"]["p95"]
+    return {
+        "run_id": run_id,
+        "policy": run["policy"],
+        "seed": run["seed"],
+        "prompt_mix": run["prompt_mix"],
+        "arrival_rate_rps": run["arrival_rate_rps"],
+        "duration_s": run["duration_s"],
+        "plan_sha256": plan.sha256(),
+        "manifest_sha256": manifest_sha,
+        "config_sha256": run["config_sha256"],
+        "git_commit": run["git_commit"],
+        "git_dirty": run["git_dirty"],
+        "started_ns": run["started_ns"],
+        "finished_ns": run["finished_ns"],
+        "warmup_count": run["warmup_count"],
+        "counts": counts,
+        "submitted": submitted,
+        "success": success,
+        "success_rate": round(success / submitted, 4) if submitted else None,
+        "client_lag_ms": _stats(lags),
+        "engine_queue_wait_ms": _stats(engine_qw),
+        "by_class": blocks,
+        "slo": {
+            "metric": "short.ttft_ms.p95",
+            "target_ms": target,
+            "observed_ms": p95,
+            "pass": (p95 is not None and p95 <= target),
+        },
+        "service": service_info,
+        "db": str(store.path),
+    }
+
+
+def known_gaps(man: Manifest, summary: dict[str, Any]) -> list[str]:
+    gaps = [
+        "服务与负载器同机运行，未绑核（PLAN §10 风险；S1 未处理，会影响 client_lag 与吞吐）",
+        f"policy={man.policy}：服务层不组批，batches 表为空；本 run 是闭环验证，不是 S3 实验数据",
+        "单 seed、单次运行：本 run 不用于统计推断",
+        "KV 池未用 --kv-cache-memory 钉死（ADR 0001 D-13 要求 S3 前处理），批上限仍是观测量",
+    ]
+    nonzero = {k: v for k, v in summary["counts"].items() if k != "success" and v}
+    if nonzero:
+        gaps.append(f"本次非 success 计数：{nonzero}（分母仍为提交数，未剔除）")
+    if summary["client_lag_ms"]["n"] < 100:
+        gaps.append(f"client_lag 样本仅 {summary['client_lag_ms']['n']} 条，p99 即近似 max")
+    return gaps
+
+
+# ============================================================================
+# 主流程
+# ============================================================================
+
+
+def run_once(man: Manifest, *, db_path: Path, skip_guard: bool = False,
+             allow_dirty: bool = False) -> int:
+    if not skip_guard:
+        dirty = conf_dirty_files()
+        if dirty:
+            print("conf/ 不干净，拒绝开跑（AGENT.md B.11）：", file=sys.stderr)
+            for ln in dirty:
+                print("   ", ln, file=sys.stderr)
+            return 3
+
+    prov = provenance()
+    if prov.git_dirty and not allow_dirty:
+        print(f"仓库不干净（git_dirty=1），拒绝开跑：{prov.dirty_files[:5]}", file=sys.stderr)
+        print("调试可用 --allow-dirty，但那会写进 runs.git_dirty，报告里必须注明。",
+              file=sys.stderr)
+        return 4
+    if prov.git_dirty:
+        print(f"[warn] --allow-dirty：本次 git_dirty=1，已记录，报告须注明", file=sys.stderr)
+
+    env = check_env(man)
+    cfg = env["service_config"]
+    base_url = f"http://{cfg.host}:{cfg.port}"
+    if not port_free(cfg.port):
+        print(f"端口 {cfg.port} 已被占用，先停掉旧服务再跑", file=sys.stderr)
+        return 5
+
+    store = obsdb.ObsDB(db_path)
+    if store.run_status(man.run_id) is not None:
+        print(f"run_id={man.run_id} 已在库里；一个 run 只跑一次（B.5）", file=sys.stderr)
+        store.close()
+        return 6
+
+    # 计划先建（不占显存），顺便拿到序列指纹
+    tok = lg.load_tokenizer(cfg.model)
+    pool = lg.PromptPool.build(tok, tokenizer_id=cfg.model)
+    plan = lg.build_plan(
+        seed=man.seed, rate=man.arrival_rate_rps, duration_s=man.duration_s,
+        pool=pool, prompt_mix=man.prompt_mix, max_tokens=man.max_tokens,
+        long_ratio=man.long_ratio,
+    )
+    print(f"[plan] {len(plan.items)} 条, sha256={plan.sha256()[:16]}…", flush=True)
+
+    spec = build_run_spec(
+        run_id=man.run_id, policy=man.policy, arrival_rate_rps=man.arrival_rate_rps,
+        seed=man.seed, prompt_mix=man.prompt_mix, duration_s=man.duration_s,
+        manifest_path=str(man.path), model=cfg.model,
+        model_revision=cfg.model_revision, dtype=cfg.dtype,
+        warmup_count=WARMUP_N, notes=man.notes.strip() or None,
+    )
+    store.start_run(spec)
+
+    log_path = REPO / "artifacts/logs/runs" / f"{man.run_id}.service.log"
+    proc = None
+    started = False
+    try:
+        proc = start_service(man.service_config, cfg.port, log_path)
+        print(f"[service] pid={proc.pid} 启动中，日志 {log_path}", flush=True)
+        health = wait_ready(base_url, proc, log_path)
+        print(f"[service] ready，startup={health.get('startup_seconds')}s", flush=True)
+        started = True
+
+        info = httpx.get(f"{base_url}/info", timeout=10).json()
+
+        warm = asyncio.run(lg.warmup(base_url, pool, n=WARMUP_N,
+                                     max_tokens=WARMUP_MAX_TOKENS))
+        print(f"[warmup] {len(warm)} 条（不入统计）", flush=True)
+
+        loop = lg.OpenLoop(base_url, plan, pool, run_id=man.run_id,
+                           max_in_flight=man.max_in_flight)
+        t0 = time.time()
+        results = asyncio.run(loop.run())
+        print(f"[load] {len(results)} 条，{time.time() - t0:.1f}s，{loop.counts()}", flush=True)
+
+        rows = []
+        for i, ev in enumerate(warm):
+            rows.append(request_row(
+                run_id=man.run_id, request_id=f"warmup-{i}", prompt_class="short",
+                max_tokens=WARMUP_MAX_TOKENS, done=ev, is_warmup=True).params())
+        for r in results:
+            rows.append(request_row(
+                run_id=man.run_id, request_id=r.request_id, prompt_class=r.prompt_class,
+                max_tokens=r.max_tokens, planned_ns=r.planned_ns, sent_ns=r.sent_ns,
+                done=r.done, status=r.status, error=r.error).params())
+        n = store.insert_requests(rows)
+        print(f"[db] 写入 {n} 行（含 {len(warm)} 条 warmup）", flush=True)
+        store.finish_run(man.run_id)
+
+        summary = summarise(
+            store, man.run_id, plan=plan, manifest_sha=spec.manifest_sha256,
+            service_info={
+                "startup_seconds": health.get("startup_seconds"),
+                "kv_cache": info.get("kv_cache"),
+                "engine": info.get("engine"),
+                "host": cfg.host, "port": cfg.port,
+            },
+        )
+        out_dir = RESULTS / man.run_id
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "summary.json").write_text(
+            json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        (out_dir / "known_gaps.json").write_text(
+            json.dumps(known_gaps(man, summary), ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8")
+        rel = man.path.relative_to(REPO).as_posix()
+        (out_dir / "manifest.sha256").write_text(
+            f"{spec.manifest_sha256}  {rel}\n", encoding="utf-8")
+
+        print(f"[done] {man.run_id}: success={summary['success']}/{summary['submitted']} "
+              f"ttft_p95={summary['by_class']['short']['ttft_ms']['p95']} ms "
+              f"lag_p99={summary['client_lag_ms']['p99']} ms "
+              f"SLO={'PASS' if summary['slo']['pass'] else 'FAIL'}", flush=True)
+        return 0
+    except BaseException as e:  # noqa: BLE001
+        try:
+            store.finish_run(man.run_id, status="aborted")
+        except Exception:  # noqa: BLE001
+            pass
+        print(f"[fail] {type(e).__name__}: {e}", file=sys.stderr)
+        return 1
+    finally:
+        if proc is not None:
+            stop_service(proc)
+            if started:
+                print("[service] 已停止", flush=True)
+        store.close()
+
+
+def replay(man: Manifest) -> int:
+    """只重建计划并比对 hash，不发一个请求（不需要 GPU）。"""
+    from p1.service.config import ServiceConfig
+
+    cfg = ServiceConfig.load(man.service_config)
+    tok = lg.load_tokenizer(cfg.model)
+    pool = lg.PromptPool.build(tok, tokenizer_id=cfg.model)
+    plan = lg.build_plan(
+        seed=man.seed, rate=man.arrival_rate_rps, duration_s=man.duration_s,
+        pool=pool, prompt_mix=man.prompt_mix, max_tokens=man.max_tokens,
+        long_ratio=man.long_ratio,
+    )
+    sha = plan.sha256()
+    print(f"plan: {len(plan.items)} 条, sha256={sha}")
+    summary_path = RESULTS / man.run_id / "summary.json"
+    if not summary_path.exists():
+        print(f"没有 {summary_path} 可比对（该 run 还没跑过）")
+        return 0
+    recorded = json.loads(summary_path.read_text(encoding="utf-8"))["plan_sha256"]
+    ok = recorded == sha
+    print(f"记录值: {recorded}")
+    print("REPLAY OK" if ok else "REPLAY MISMATCH")
+    return 0 if ok else 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="按 manifest 跑一个 run")
+    ap.add_argument("--manifest", required=True)
+    ap.add_argument("--db", default=str(DEFAULT_DB))
+    ap.add_argument("--replay", action="store_true", help="只重建计划比对 hash，不发请求")
+    ap.add_argument("--allow-dirty", action="store_true")
+    ap.add_argument("--skip-guard", action="store_true")
+    args = ap.parse_args(argv)
+
+    man = Manifest.load(args.manifest)
+    if args.replay:
+        return replay(man)
+    return run_once(man, db_path=Path(args.db), skip_guard=args.skip_guard,
+                    allow_dirty=args.allow_dirty)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

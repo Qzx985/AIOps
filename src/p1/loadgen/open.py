@@ -459,14 +459,10 @@ def load_tokenizer(model_path: str) -> Any:
 
 
 def percentile(values: Iterable[float], q: float) -> float | None:
-    """最近秩法。样本少时不插值造假（与 S0 口径一致）。"""
-    s = sorted(values)
-    if not s:
-        return None
-    import math
+    """分位数。实现只有一处（p1.metrics.timing.pct），这里只是转发。"""
+    from p1.metrics import timing  # noqa: PLC0415
 
-    k = max(0, min(len(s) - 1, math.ceil(q * len(s)) - 1))
-    return s[k]
+    return timing.pct(list(values), q)
 
 
 async def warmup(base_url: str, pool: PromptPool, *, n: int = 1,

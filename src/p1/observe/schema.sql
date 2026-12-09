@@ -39,6 +39,9 @@
 --     "success 必须有 arrived+finish" 的 CHECK；status 增加 client_overflow。
 --     理由：被拒/超时/仍在排队/负载器自己丢掉的请求也要进库（B.9 分母=提交数），
 --     但它们确实没有服务端时间点；负载器丢弃与服务端拒收必须在状态上分开。
+--   v1 修订（S1 第 4 步）：runs.policy 的 'serial' 改名 'passthrough'。
+--     理由：'serial' 会与"客户端串行发送"这条红线撞名；本意是"服务层不组批直通"。
+--     仍无任何库实例被创建过，不升 user_version。
 -- ============================================================================
 
 PRAGMA user_version = 1;
@@ -60,7 +63,11 @@ CREATE TABLE IF NOT EXISTS runs (
     git_commit          TEXT    NOT NULL,
     git_dirty           INTEGER NOT NULL CHECK (git_dirty IN (0, 1)),
     -- 实验变量：改任何一项 = 新 run_id
-    policy              TEXT    NOT NULL CHECK (policy IN ('serial', 'fcfs', 'budget')),
+    --
+    -- passthrough = 服务层不组批，逐条交给引擎（S0/S1 的状态）；
+    -- fcfs / budget = S2 的两版组批器。不叫 "serial"：那会和
+    -- "客户端串行发送"（AGENT.md C 红线）撞名，读报告的人会误解。
+    policy              TEXT    NOT NULL CHECK (policy IN ('passthrough', 'fcfs', 'budget')),
     arrival_rate_rps    REAL    NOT NULL CHECK (arrival_rate_rps > 0),
     seed                INTEGER NOT NULL,
     prompt_mix          TEXT    NOT NULL CHECK (prompt_mix IN ('short', 'mixed', 'long')),

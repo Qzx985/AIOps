@@ -70,10 +70,15 @@ def provenance(repo: Path = REPO_ROOT) -> Provenance:
 
     仓库不干净时**不抛异常**，只把 git_dirty=1 记下来。理由：脏状态下的 run
     有时是必要的（调试），但必须留痕——报告里出现"来源不明的数字"才是灾难。
-    真正拦人的闸门在 `make run`（B.11：git diff --quiet conf/）。
+    真正拦人的闸门在 `make run`（B.11：conf/ 必须干净）。
+
+    脏 = **已跟踪文件有改动**（`--untracked-files=no`）。未跟踪文件不算：
+    跑完一个 run 会写出 results/<run_id>/summary.json，如果它让仓库变"脏"，
+    下一个 run 就永远跑不动了。conf/ 下的未跟踪文件另有闸门单独挡
+    （未入库的 manifest 等于没有预注册物证，见 p1.run.conf_dirty_files）。
     """
     commit = _git(repo, "rev-parse", "HEAD")
-    status = _git(repo, "status", "--porcelain")
+    status = _git(repo, "status", "--porcelain", "--untracked-files=no")
     dirty_files = tuple(ln for ln in status.splitlines() if ln.strip())
     return Provenance(
         git_commit=commit,
