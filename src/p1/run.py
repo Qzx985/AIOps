@@ -269,6 +269,48 @@ def start_service(cfg_path: str, port: int, log_path: Path,
     return proc
 
 
+def start_mem_sampler(run_id: str) -> subprocess.Popen | None:
+    """旁路采样显存（峰值显存图要时间序列，`/info` 只有跑完后的静态读数）。
+
+    走 `nvidia-smi --loop-ms=200` 独立进程，**不参与任何指标计算**：
+    它只写 artifacts/mem/<run_id>.csv，不进库、不进 summary 的统计口径。
+    失败一律不阻断实验（nvidia-smi 缺失/WSL 不支持 --loop-ms），
+    由 known_gaps 如实记"没有显存时间序列"。
+    """
+    out = REPO / "artifacts/mem" / f"{run_id}.csv"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fp = out.open("w", encoding="utf-8")
+    try:
+        proc = subprocess.Popen(
+            ["nvidia-smi", "--query-gpu=timestamp,memory.used,utilization.gpu",
+             "--format=csv,noheader,nounits", "--loop-ms=200"],
+            stdout=fp, stderr=subprocess.DEVNULL, start_new_session=True,
+        )
+    except (FileNotFoundError, OSError) as e:  # noqa: BLE001
+        fp.close()
+        print(f"[mem] 采样器启动失败（不影响实验）：{e}", flush=True)
+        return None
+    proc._log_fp = fp  # type: ignore[attr-defined]
+    print(f"[mem] 显存采样 -> {out}", flush=True)
+    return proc
+
+
+def stop_mem_sampler(proc: subprocess.Popen | None) -> None:
+    if proc is None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=5)
+    except Exception:  # noqa: BLE001
+        try:
+            proc.kill()
+        except Exception:  # noqa: BLE001
+            pass
+    fp = getattr(proc, "_log_fp", None)
+    if fp is not None:
+        fp.close()
+
+
 def wait_ready(base_url: str, proc: subprocess.Popen, log_path: Path,
                timeout_s: float = READY_TIMEOUT_S) -> dict[str, Any]:
     t0 = time.time()
@@ -530,6 +572,10 @@ def known_gaps(man: Manifest, summary: dict[str, Any]) -> list[str]:
         gaps.append(f"本次非 success 计数：{nonzero}（分母仍为提交数，未剔除）")
     if summary["client_lag_ms"]["n"] < 100:
         gaps.append(f"client_lag 样本仅 {summary['client_lag_ms']['n']} 条，p99 即近似 max")
+    mem = REPO / "artifacts/mem" / f"{man.run_id}.csv"
+    if not mem.exists() or mem.stat().st_size == 0:
+        gaps.append("没有显存时间序列（nvidia-smi 旁路采样器未产出）："
+                    "峰值显存只能取跑完后的静态读数，不是时间序列峰值")
     return gaps
 
 
@@ -641,6 +687,7 @@ def run_once(man: Manifest, *, db_path: Path, skip_guard: bool = False,
 
     log_path = REPO / "artifacts/logs/runs" / f"{man.run_id}.service.log"
     proc = None
+    mem_proc = None
     started = False
     try:
         proc = start_service(man.service_config, cfg.port, log_path,
@@ -658,6 +705,9 @@ def run_once(man: Manifest, *, db_path: Path, skip_guard: bool = False,
         started = True
 
         info = httpx.get(f"{base_url}/info", timeout=10).json()
+        # 显存时间序列（峰值显存图的数据源）。放在服务 ready 之后启动：
+        # 模型加载期的峰值是 S0 记录的 23,121 MiB，这里要的是**服务期**的曲线。
+        mem_proc = start_mem_sampler(man.run_id)
 
         # S2 起 warmup 填满一批：barrier 首次提交 15 条会触发新 shape 的 CUDA graph
         # 捕获与新 kernel 选择，只暖 1 条等于只暖了 batch=1 的路径（S2 开工前已定）。
@@ -738,6 +788,7 @@ def run_once(man: Manifest, *, db_path: Path, skip_guard: bool = False,
         print(f"[fail] {type(e).__name__}: {e}", file=sys.stderr)
         return 1
     finally:
+        stop_mem_sampler(mem_proc)
         if proc is not None:
             stop_service(proc)
             if started:

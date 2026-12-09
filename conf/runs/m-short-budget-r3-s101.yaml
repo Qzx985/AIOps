@@ -1,0 +1,39 @@
+# conf/runs/m-short-budget-r3-s101.yaml — S3 主实验：short 负载 × budget × 第 3 档（3.0 rps）
+#
+# 纯短输入（202 tok）。prefill 只有 mixed 的 1/3，容量更高，预期三档内到不了它自己的拐点——这本身是'长短分开'要说明的事
+# budget：批内 token 卡 2,048（引擎闸门仍 16,384，ADR 0004 D-19）
+# high = fcfs 仍平稳的最大到达率（pilot 实测 rho=0.226；3.2 的 0.323 被排除）——G3 的判定点
+#
+# 预注册：本文件必须在跑之前 commit（make run 拒脏 conf）。
+# 一个 run_id 只跑一次，改任何参数 = 新 run_id（AGENT.md B.5）。
+# 参数依据：ADR 0004（batch_target / token_budget / 90 s / discard=ceil(15/λ)）；
+#           三档与判据：conf/g3.yaml。
+
+run_id: m-short-budget-r3-s101
+policy: budget
+seed: 101
+
+workload:
+  prompt_mix: short
+  arrival_rate_rps: 3.0
+  duration_s: 90
+  max_tokens: 64
+  max_in_flight: 512
+  long_ratio: 0.0
+  discard_start_s: 5      # ceil(15/3.0) = 5
+
+policy_config:
+  max_wait_ms: 50
+  batch_target: 8
+  token_budget: 2048
+  starvation_n: 3
+
+service_config: conf/service/pinned-kv-budget.yaml
+
+model_revision: b968826d9c46dd6066d109eabc6255188de91218
+engine: vllm 0.34.0
+
+notes: |
+  S3 主实验第 3 档。high = fcfs 仍平稳的最大到达率（pilot 实测 rho=0.226；3.2 的 0.323 被排除）——G3 的判定点。
+  统计口径：长短分列；P95 附 n；成功率分母 = 提交数。
+  显存由 nvidia-smi 旁路采样（artifacts/mem/m-short-budget-r3-s101.csv），不进指标口径。
