@@ -1,0 +1,31 @@
+# conf/runs/s3-pilot-high-fcfs-s101.yaml — S3 pilot：high 点（3.4 rps）fcfs 臂
+#
+# high = 1.15 × 容量_fcfs = 3.42 -> 3.4。fcfs 在 115% 容量，**预期发散**（队列线性增长），
+# 所以这一点只用来看拐点形状，**不参与 G3 的 CI 判定**（非平稳，见 conf/g3.yaml）。
+# budget 在同一点是 97% 容量，预期也接近饱和但尚未发散 —— 两版在这里的差别是"容量差"。
+
+run_id: s3-pilot-high-fcfs-s101
+policy: fcfs
+seed: 101
+
+workload:
+  prompt_mix: mixed
+  arrival_rate_rps: 3.4
+  duration_s: 90
+  max_tokens: 64
+  max_in_flight: 512
+  long_ratio: 0.5
+  discard_start_s: 5
+
+policy_config:
+  max_wait_ms: 50
+  batch_target: 8
+
+service_config: conf/service/pinned-kv.yaml
+
+model_revision: b968826d9c46dd6066d109eabc6255188de91218
+engine: vllm 0.34.0
+
+notes: |
+  pilot high：fcfs 115% 容量，预期发散。只用于曲线形状与"拐点在哪"，
+  不进 G3 的 CI 判定（非平稳点上 bootstrap 区间没有统计意义）。

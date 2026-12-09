@@ -62,12 +62,24 @@ design:
   # 选点规则预先钉死，避免"看结果挑点"：
   rates_rule:
     low: "0.4 × min(容量_fcfs, 容量_budget)"
-    mid: "0.8 × 容量_budget"        # 两版都平稳、但 budget 已明显排队
+    mid: "min(0.8 × 容量_budget, 0.9 × 容量_fcfs)"   # 见下方冲突说明
     high: "1.15 × 容量_fcfs"        # 越过 fcfs 容量，看发散
+  # ---------------------------------------------------------------- 冲突与修正
+  # pilot v2 实测（mixed、10 rps、30 s、batch_target=8）：
+  #   容量_fcfs = 2.97 rps，容量_budget = 3.50 rps（差 18%）
+  # 原规则 mid = 0.8 × 容量_budget = 2.80，而 2.80 是 fcfs 容量的 94%——
+  # 已经不算"两版都平稳"，与 mid 的原始意图（两版都平稳、budget 已明显排队）冲突。
+  # 两条约束在容量只差 18% 时无法同时满足，取 min，并把冲突留在这里。
+  # 这是 pilot（exploratory，不是实验数据）之后对**规则**的修正，不是对结果的挑选：
+  # 修正后的三档在跑任何 m-* 之前写进 manifest 并 commit。
+  resolved_rates_rps:
+    low: 1.2      # 0.4 × 2.97 = 1.19
+    mid: 2.67     # min(2.80, 0.9×2.97=2.67)
+    high: 3.4     # 1.15 × 2.97 = 3.42
   batch_target: 8                   # ADR 0004 D-18
   token_budget: 2048                # ADR 0004 D-19（budget 臂；fcfs 臂不看它）
   duration_s: 90                    # ADR 0004 D-21
-  discard_start_s_rule: "ceil(max_num_seqs / arrival_rate_rps)"   # 15/λ：2→8、5→3、7→3
+  discard_start_s_rule: "ceil(max_num_seqs / arrival_rate_rps)"   # 15/λ：1.2→13、2.67→6、3.4→5
   seed: 101
 
 # ---------------------------------------------------------------- 已知的判定风险

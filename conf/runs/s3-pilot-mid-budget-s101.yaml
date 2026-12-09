@@ -1,0 +1,31 @@
+# conf/runs/s3-pilot-mid-budget-s101.yaml — S3 pilot：mid 点（2.67 rps）budget 臂
+#
+# 与 fcfs 臂**只差 policy 与 token_budget**。budget 在 2.67 是 76% 容量，应比 fcfs 轻。
+# 预期：批 2–3、prefill ~0.42 s、TTFT 明显低于 fcfs —— 这是 G3 的候选证据。
+
+run_id: s3-pilot-mid-budget-s101
+policy: budget
+seed: 101
+
+workload:
+  prompt_mix: mixed
+  arrival_rate_rps: 2.67
+  duration_s: 90
+  max_tokens: 64
+  max_in_flight: 512
+  long_ratio: 0.5
+  discard_start_s: 6
+
+policy_config:
+  max_wait_ms: 50
+  batch_target: 8
+  token_budget: 2048
+  starvation_n: 3
+
+service_config: conf/service/pinned-kv-budget.yaml
+
+model_revision: b968826d9c46dd6066d109eabc6255188de91218
+engine: vllm 0.34.0
+
+notes: |
+  pilot mid：budget 76% 容量。若 TTFT 与 fcfs 差不到 20%，G3 在这个设计下判负。

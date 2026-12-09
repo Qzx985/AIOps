@@ -1,0 +1,32 @@
+# conf/runs/s3-pilot-high-budget-s101.yaml — S3 pilot：high 点（3.4 rps）budget 臂
+#
+# budget 在 3.4 是 97% 容量：接近饱和、尚未明确发散。与 fcfs 的 115% 形成对照，
+# 用来验证"token 预算把容量右移，所以在同一个到达率下 fcfs 先塌"。
+
+run_id: s3-pilot-high-budget-s101
+policy: budget
+seed: 101
+
+workload:
+  prompt_mix: mixed
+  arrival_rate_rps: 3.4
+  duration_s: 90
+  max_tokens: 64
+  max_in_flight: 512
+  long_ratio: 0.5
+  discard_start_s: 5
+
+policy_config:
+  max_wait_ms: 50
+  batch_target: 8
+  token_budget: 2048
+  starvation_n: 3
+
+service_config: conf/service/pinned-kv-budget.yaml
+
+model_revision: b968826d9c46dd6066d109eabc6255188de91218
+engine: vllm 0.34.0
+
+notes: |
+  pilot high：budget 97% 容量。若它在这里也发散，说明 3.4 已越过两版容量，
+  正式 high 档要下调（但那属于看结果改点，需明确记录）。

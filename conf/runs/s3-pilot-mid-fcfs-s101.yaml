@@ -1,0 +1,33 @@
+# conf/runs/s3-pilot-mid-fcfs-s101.yaml — S3 pilot：mid 点（2.67 rps）fcfs 臂
+#
+# mid = min(0.8×容量_budget, 0.9×容量_fcfs) = min(2.80, 2.67) = 2.67（见 conf/g3.yaml）。
+# 这一点是 G3 的候选判定条件：fcfs 在 90% 容量、budget 在 76%，**两版都应平稳**，
+# 平稳才谈得上 bootstrap CI。若 fcfs 在这里非平稳（Spearman |rho| ≥ 0.3），G3 换点重来。
+#
+# discard = ceil(15/2.67) = 6 s（规则不变，λ 变了值跟着变）
+
+run_id: s3-pilot-mid-fcfs-s101
+policy: fcfs
+seed: 101
+
+workload:
+  prompt_mix: mixed
+  arrival_rate_rps: 2.67
+  duration_s: 90
+  max_tokens: 64
+  max_in_flight: 512
+  long_ratio: 0.5
+  discard_start_s: 6
+
+policy_config:
+  max_wait_ms: 50
+  batch_target: 8
+
+service_config: conf/service/pinned-kv.yaml
+
+model_revision: b968826d9c46dd6066d109eabc6255188de91218
+engine: vllm 0.34.0
+
+notes: |
+  pilot mid：fcfs 90% 容量。预期批 ~8、prefill ~1.2 s、queue_wait 明显但平稳。
+  与 s3-pilot-mid-budget-s101 配对判 P95 差与 CI。
