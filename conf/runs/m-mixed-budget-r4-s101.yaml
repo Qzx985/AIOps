@@ -1,0 +1,34 @@
+# conf/runs/m-mixed-budget-r4-s101.yaml — 补测：mixed × budget × 3.4 rps（曲线右端）
+#
+# 与 m-mixed-fcfs-r4-s101 配对，只差 policy 与 token_budget。
+# pilot 在 3.4 上 budget 的 rho = -0.04（仍平稳）、p95 2.8 s，fcfs 是 7.5 s。
+# 若正式数据复现这个量级，就说明"token 预算把容量右移"不是 pilot 的偶然。
+#
+# **不进 G3 判定**：配对臂 fcfs 非平稳，判定必须成对做，所以整组只作定性。
+
+run_id: m-mixed-budget-r4-s101
+policy: budget
+seed: 101
+
+workload:
+  prompt_mix: mixed
+  arrival_rate_rps: 3.4
+  duration_s: 90
+  max_tokens: 64
+  max_in_flight: 512
+  long_ratio: 0.5
+  discard_start_s: 5
+
+policy_config:
+  max_wait_ms: 50
+  batch_target: 8
+  token_budget: 2048
+  starvation_n: 3
+
+service_config: conf/service/pinned-kv-budget.yaml
+
+model_revision: b968826d9c46dd6066d109eabc6255188de91218
+engine: vllm 0.34.0
+
+notes: |
+  补测档（非主矩阵）：mixed/budget 3.4 rps。与 fcfs 配对看"谁先塌"。

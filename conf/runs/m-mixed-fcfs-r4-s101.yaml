@@ -1,0 +1,37 @@
+# conf/runs/m-mixed-fcfs-r4-s101.yaml — 补测：mixed × fcfs × 3.4 rps（曲线右端）
+#
+# 为什么加这一档：12 组主矩阵的三档（1.2 / 2.67 / 3.0）全部 100% success、
+# 吞吐等于到达率——没有一组真正饱和，曲线只画到拐点之前，"转折点"无从定位。
+# 3.4 是 pilot 里 fcfs 第一次出现"队列涨落"的点（p95 7.5 s，rho 0.324）。
+#
+# **不进 G3 判定**：fcfs 在这一点非平稳（|rho| ≥ 0.3），按 conf/g3.yaml 的
+# stationarity_check 不能用于 bootstrap CI。它只用来把曲线的右端补齐、把
+# "拐点在 3.0–3.4 之间"从 pilot 的说法变成正式数据。
+#
+# 它不在 12 组主矩阵里，所以不放进 scripts/s3_make_manifests.py。
+
+run_id: m-mixed-fcfs-r4-s101
+policy: fcfs
+seed: 101
+
+workload:
+  prompt_mix: mixed
+  arrival_rate_rps: 3.4
+  duration_s: 90
+  max_tokens: 64
+  max_in_flight: 512
+  long_ratio: 0.5
+  discard_start_s: 5      # ceil(15/3.4) = 5
+
+policy_config:
+  max_wait_ms: 50
+  batch_target: 8
+
+service_config: conf/service/pinned-kv.yaml
+
+model_revision: b968826d9c46dd6066d109eabc6255188de91218
+engine: vllm 0.34.0
+
+notes: |
+  补测档（非主矩阵）：mixed/fcfs 3.4 rps，用于曲线右端与拐点定位。
+  预期非平稳（pilot rho=0.324），只报数不参与 G3 判定。
