@@ -46,6 +46,22 @@ def client_lag_ms(planned_ns: int | None, sent_ns: int | None) -> float | None:
     return _ms(sent_ns - planned_ns)
 
 
+def arrival_lag_ms(planned_ns: int | None, arrived_ns: int | None) -> float | None:
+    """arrival_lag = 服务端收到 - 计划到达（ms）。PLAN §7 给 client_lag 写的原式。
+
+    和 `client_lag_ms`（发车 - 计划）不是一回事，差额 = 建连 + accept + 网络：
+        client_lag 测"我们准时发车了吗"
+        arrival_lag 测"请求准时到服务端了吗"
+    2026-12-09 实测（s2-smoke6）：client_lag p99 0.035 ms，arrival_lag p99 11.37 ms。
+    只报前者会把开环精度说好一个数量级，所以两个都报。
+
+    两侧都是 perf_counter_ns（同机同 CLOCK_MONOTONIC），可直接相减（B.6）。
+    """
+    if planned_ns is None or arrived_ns is None:
+        return None
+    return _ms(arrived_ns - planned_ns)
+
+
 def pct(values: Sequence[float], q: float) -> float | None:
     """最近秩法分位数（向上取秩，不插值）。
 

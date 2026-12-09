@@ -351,9 +351,8 @@ def summarise(store: obsdb.ObsDB, run_id: str, *, plan: lg.Plan,
     # 差额就是建连 + accept + 网络。两个数一起报，client_lag 才遮不住东西。
     # 两侧都是 perf_counter_ns（同机同 CLOCK_MONOTONIC），可直接相减（B.6）。
     arrival_lags = [
-        (r["arrived_ns"] - r["planned_ns"]) / 1e6
-        for r in steady
-        if r["arrived_ns"] is not None and r["planned_ns"] is not None
+        v for r in steady
+        if (v := timing.arrival_lag_ms(r["planned_ns"], r["arrived_ns"])) is not None
     ]
 
     def series(recs: list[dict[str, Any]], key: str) -> list[float]:

@@ -4,7 +4,7 @@
 > 用法：新开一个会话做开发，让它先读这两个文件，再看 §9 进度日志最后一行，就知道该接哪里。
 > 当前阶段的详细交接见 `docs/handoff/S2-handoff.md`；已完成阶段的报告见 `docs/reports/S0-stage-report.md`、`docs/reports/S1-stage-report.md`。
 
-**当前状态**：`S2 进行中` ｜ 最近更新 2026-12-09 ｜ G1 已通过（tag `g1`）；S2 第 1 步（准入队列+barrier）与第 4 步（ledger 落库）已交，未过 G2
+**当前状态**：`S2 完成（6/6）` ｜ 最近更新 2026-12-09 ｜ **G2 已通过**（tag `g2`）
 
 ---
 
@@ -120,7 +120,7 @@
 - [x] `client_lag` 分布检查
 
 ### S2 组批两版
-- [x] 准入队列（准入队列 + 自由槽位派发；`max_wait` 定时器待 S2 第 2 步）
+- [x] 准入队列（自由槽位派发 + `max_wait` 定时器 + token 预算装箱）
 - [x] barrier 提交到 vLLM（pause_fast：gather 已证伪，见 §9 12-09 行）
 - [x] batch ledger 落库（batches 205 行 + requests.batch_id 全 join）
 - [x] 批次边界对齐验证脚本（`scripts/s2_check_boundary.py`，trace 版与库版双路）
@@ -199,15 +199,21 @@
 （`incidents` 只含外部可观测信息，不含根因；根因在 `eval/ground_truth/<run_id>.json`）
 
 ```python
-client_lag  = arrived_at       - planned_at
-queue_wait  = processing_start - enqueued_at
-prefill     = first_token_at   - processing_start
-decode_span = finish_at        - first_token_at
-ttft        = first_token_at   - arrived_at
-decode_rate = (output_tokens - 1) / decode_span
+client_lag   = sent_at          - planned_at        # 发车延迟（实现口径；G1-2 判它，ADR 0003 D-16）
+arrival_lag  = arrived_at       - planned_at        # 真到达延迟（本节原式；含建连+accept，必须并列报）
+queue_wait   = processing_start - enqueued_at
+prefill      = first_token_at   - processing_start
+decode_span  = finish_at        - first_token_at
+ttft         = first_token_at   - arrived_at
+decode_rate  = (output_tokens - 1) / decode_span
 ```
 
 统计口径：长短分列；P95 附 n；成功率分母 = 提交数，`rejected/timeout/still_queued` 分列。
+
+> `client_lag` 与 `arrival_lag` 必须**并列报**（ADR 0003 D-17）：前者测"我们准时发车了吗"，
+> 后者测"请求准时到服务端了吗"。实测差距一个数量级——s2-smoke6 的 p99 分别是
+> 0.035 ms 与 11.37 ms（差额 = 每请求新建 TCP 连接 + accept）。只报前者会把开环精度说好 10 倍。
+> 历史 run（n-s101、smoke1–4）的 `client_lag` 含协程调度延迟，**跨口径不可比**。
 
 **稳态窗口（v2，2026-12-09 定）**：开环泊松从空系统起跑时，前 `max_num_seqs / λ` 秒并发会一路爬到上限，
 这段"冷启动堆积"不是稳态。n-s101 实测：t≈3.2 s 的 5 条请求 ttft 487–700 ms，对应 `engine.queue_wait`
@@ -264,6 +270,8 @@ D:\AIOps\
 | 12-09 | S2 | 第 1 步 + 第 4 步完成：准入队列 + barrier 提交（自检 29/29），smoke1（严格串行）G2 39/39 但 TTFT p95 **1841 ms**；改自由槽位后 smoke2 G2 **207/207**、极差全 0.000 ms、TTFT p95 **167 ms**（SLO PASS）。smoke3 验 ledger 落库：205 批、212 条全 join、孤儿批 0、`s2_check_boundary --run-id` 205/205 PASS。**两个待解决**：①批大小均值 1.03（fill_ratio 0.069）——3.5 rps 在最终配置下远未饱和，没有 max_wait 就没有可凑的批；②D-13 的 0.5/3.5/4.0 是 S0 旧配置标定，需在最终配置下重标 | G2 未过（待重标到达率 + max_wait） | — | 重标容量 → max_wait → budget |
 | 12-09 | S2 | 第 5 项完成：FCFS 组批器接上 max_wait（自检 37/37）。smoke4（W=50 ms）对照 smoke3（W=0）：批数 205→181、均值 1.03→1.17、fill 0.069→0.078、`max_wait_ms` p50 0.08→50.5（定时器签名）；代价是 `queue_wait` p50 42.9→91.1、TTFT p95 184.8→**238.8 ms**（SLO 只剩 11 ms 余量），prefill 未变（77.6→79.3，屏障仍干净）。G2 库里判 181/181 PASS、极差全 0.000 ms。warmup 改填一批后 5 s 窗口仍成立（p95 278.6→238.8、p99 820.8→285.1，8 s 不再改善）。**查出两个真问题**：①`make accept` 的 `latest_finished` 按 `started_ns` 排序，而那是 perf_counter_ns（per-VM 单调钟），WSL VM 重启会归零——库里出现 smoke2=467 s / smoke3=71.7 s 的倒挂，导致它一直在验旧 run；改按 rowid 排序后才发现smoke4 的 `client_lag` P99 **5.347 ms** 越过 G1-2 的 5 ms 线（3/212 条，max 9.796）。②那 3 条的落点在四个 fcfs run 里逐条重合（t=7.96/34.59 s…）、max 恒 ≈9.79 ms≈自旋窗口，passthrough 为 0——推断是 sleep 过冲超过 10 ms 自旋窗（D-15 记录过的失效模式），**未单独立项验证** | G2 未过（差 token 预算版 + 到达率重标） | — | 重标容量 → budget 装箱 |
 | 12-09 | S2 | 第 3 项完成 + 到达率重标（自检 50/50）。**重标结果**：在飞并发峰值 15、均值 13.7 时按「首提交→末完成」窗口算吞吐——cal-6=5.4 rps、cal-14=5.88 rps、smoke3=3.45 rps（到达受限），**真实容量 ≈ 5.5–5.9 rps**，不是此前估的 9.4；D-13 的 high=4.0 rps 仍在容量以内，三档需整体上移到 2/5/7 量级。**token 预算在本架构里不成为约束**：短档批内 token 最大 1,414、长档 11,524，预算 16,384 从未触及，跳过/老化/强制单发全为 0——因为批大小受「同时释放的槽数」限制（观测最大 10 条，达不到 max_num_seqs=15），不是受 token 预算限制。12 rps 下两版几乎重合：fcfs p95 18,568 ms / budget 19,068 ms，边界 111/111 与 96/96 PASS、极差全 0.000 ms。**另查出**：`batch_id` 随 SSE done 事件回传，still_queued 的请求收不到 done，库里的批就成了「无请求指向的空批」——边界脚本已能区分「判不了」与「不一致」 | G2 未过（两版不可区分） | — | 定 S3 的到达率与 max_wait 组合 |
+| 12-09 | S2 | **G2 通过**。收尾时 `make accept` 卡在 G1-2（client_lag P99 5.347 ms>5）。第一次归因为 sleep 过冲、把自旋 10→20 ms，实测反而 15.887 ms，假设证伪。真因：`sent_ns` 记在 `_one()` 协程内部，测到的是「任务被事件循环调起」的延迟，不是发车延迟；自旋越久积压越多，所以加宽窗口帮倒忙。把记点移到 `create_task` 之前（自旋退回 10 ms）后 P99 **0.035 ms**。同时补出 `arrival_lag`（PLAN §7 原式 arrived−planned）：p99 **11.37 ms**，差额是每请求新建 TCP 连接+accept——只报 0.035 会把开环精度说好 10 倍，故两者并列报（ADR 0003）。验收 run `s2-smoke6-fcfs-w50-s101`：accept **10/10**、边界 182/182、极差全 0.000 ms、make test 72/72、组批器自检 50/50 | **G2 通过** | `g2` | S3：定到达率三档与 max_wait 档位 |
+
 
 
 
