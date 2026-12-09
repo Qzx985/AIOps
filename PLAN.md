@@ -3,7 +3,7 @@
 > 这份文件管**计划与进度**；`AGENT.md` 管**规则**。两者冲突时规则优先。
 > 用法：新开一个会话做开发，让它先读这两个文件，再看 §9 进度日志最后一行，就知道该接哪里。
 
-**当前状态**：`S1 进行中（4/7 + 窗口规则）` ｜ 最近更新 2026-12-09 ｜ 阶段 S1 / G0 已通过（tag `g0`）
+**当前状态**：`S1 完成（7/7 + 窗口规则）` ｜ 最近更新 2026-12-09 ｜ **G1 判据全过（`make accept` 10/10）**，待合入 main 打 tag `g1`
 
 ---
 
@@ -80,7 +80,7 @@
 | 阶段 | 天 | 产出物 | 门禁 |
 |---|---|---|---|
 | S0 环境与计时 | D1 | 可流式服务、五段计时、CUDA event 对齐记录、§3 全部数字 | **G0 ✅ 2026-12-08**：各段与 GPU 事件偏差最大 3.54 ms < 5 ms；tokenize 单列 0.198–0.618 ms |
-| S1 正常闭环 | D2 | `schema.sql`、观测写入、open-loop 负载器、`make accept` | **G1** 同 seed 重放序列 hash 一致；`client_lag` P99 < 5 ms；一条命令起停 |
+| S1 正常闭环 | D2 | `schema.sql`、观测写入、open-loop 负载器、`make accept` | **G1 判据全过 2026-12-09**（`make accept` 10/10）：同 seed hash `46ce2dd7…` 一致；`client_lag` P99 **1.171 ms**（n=212 @3.5 rps）；`make run/replay/accept` 一条命令起停 |
 | S2 组批两版 | D3 | FCFS 与 token 预算组批器、barrier 提交、batch ledger | **G2** 我们记的批次边界与引擎侧执行一致（用 request_id 对齐验证） |
 | S3 主实验 | D4 | 12 组 run、转折点曲线、吞吐/显存 | **G3** 至少一条件两策略 P95 TTFT 差 > 20% 且 CI 不重叠；拒绝/超时/排队分项有数 |
 | S4 故障与规则 | D5 | 三类故障注入、阈值规则、事件合并表 | **G4** 每类可重放；告警能指到 request_id；MTTD 与误报可出数 |
@@ -114,9 +114,9 @@
 - [x] open-loop 负载器（泊松到达、长短两类、固定 seed、预 tokenize）
 - [x] `make run` + manifest 校验（`git diff --quiet conf/`）
 - [x] 稳态窗口规则（`discard_start_s` 预注册 + 可从库复算）
-- [ ] `make replay` 序列 hash 校验
-- [ ] `make accept` 验收脚本
-- [ ] `client_lag` 分布检查
+- [x] `make replay` 序列 hash 校验
+- [x] `make accept` 验收脚本
+- [x] `client_lag` 分布检查
 
 ### S2 组批两版
 - [ ] 准入队列（`max_wait` 定时器、token 预算）
@@ -258,6 +258,7 @@ D:\AIOps\
 | 12-09 | S1 | 清单 3 完成：`loadgen/open.py`（计划先行 → 照单发车；泊松间隔；长短两档 prompt 池按 token 数建，预 tokenize 后不再 encode；自旋 1 ms 到点）+ `scripts/s1_verify_loadgen.py` 18/18 PASS。同 seed 序列 hash `adfe0961…` 可复现、换 seed 变；30 s @3.5 rps 对假服务跑 103 条全 success，`client_lag` p50 0.048 / p99 1.335 ms（G1 的 5 ms 线有余量）；纯 sleep 对照 p99 1.789 ms。记录已能整批入库并在库里重算 lag/ttft | G1 未过（S1 3/7） | — | S1 第 4 步：`make run` + manifest 校验 |
 | 12-09 | S1 | 清单 4 完成：`make run` 端到端跑通 **n-s101**（212 条全 success，ttft p50 119.9 / p95 211.5 / p99 632.9 ms，lag p99 1.17 ms，SLO 250 PASS，git_dirty=0，213 行落库含 1 条 warmup）。**发现两个真问题**：①关停顺序——`killpg(SIGTERM)` 直接打死 EngineCore，主进程 output_handler 抛 `EngineDeadError`；改为先给主进程 SIGINT 走 lifespan，验证 26.2 s 启动 / 3.3 s 干净停止 / 0 ERROR。②3 s 冷启动堆积：5 条请求 ttft 487–700 ms，对应 `engine.queue_wait` 362–559 ms，而服务侧 queue_wait 仅 0.05 ms——再次证明"是否排队只能看 engine.queue_wait" | G1 未过（S1 4/7） | — | 定稳态窗口规则 |
 | 12-09 | S1 | 定**稳态窗口规则**：`workload.discard_start_s` 进 manifest 预注册、随哈希落库；延迟统计取 `[load_t0+discard, ∞)`，计数类指标不受影响；丢弃段不删数据、单独报。schema 升 **v2**（runs 增 `discard_start_s` / `load_t0_ns`）+ v1→v2 加法迁移（真实库已迁）。`scripts/window_stats.py` 对账 n-s101：discard 0/3/5/8 s → p95 211.5/**214.3**/186.3/188.1、p99 632.9/667.7/**225.1**/225.1、>250ms 6/6/**1**/1；丢弃 25 条（p50 145.6）。**3 s 反而更差**，说明 N 只由 cap/λ 推、不按结果调。`make test` 72 项全过 | G1 未过（S1 4/7） | — | S1 第 5 步：`make replay` 序列 hash 校验 |
+| 12-09 | S1 | 清单 5–7 完成：`make replay` 比对 `46ce2dd7…` **REPLAY OK**；`scripts/s1_lag_probe.py` 0.5 rps × 60 s 测四种自旋（n=34）：纯 sleep p99 7.33 / spin1 4.02 / spin5 2.34 / **spin10 0.074 ms** → 归因为 `asyncio.sleep` 最多晚醒 ~7 ms，自旋窗口小于过冲量时完全无效，默认改 10 ms（ADR 0002 D-15）。`scripts/s1_accept.py` + `make accept` 固化 G1 十条判据 → **10/10 PASS**。另加 `--resummary`：从库重算历史 summary（n-s101 重算后数字一字未变，仅新增 window 块） | **G1 判据全过**（待合入 main 打 tag） | — | 合入 main、打 `g1`，进 S2 组批两版 |
 
 > 每次收工追加一行。跨会话接手时，只看本表最后一行 + §5 未勾选的项。
 

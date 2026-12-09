@@ -554,11 +554,69 @@ def replay(man: Manifest) -> int:
     return 0 if ok else 1
 
 
+def resummary(man: Manifest, run_id: str, db_path: Path) -> int:
+    """从库里重算某个已完成 run 的 summary（不重跑、不改原始行）。
+
+    用途：指标口径变了（比如加稳态窗口）之后，让历史 run 的 summary 与新代码一致。
+    只重写派生文件，requests 表不动；重算前后把关键数字打出来，变了就是 bug。
+    """
+    from p1.service.config import ServiceConfig
+
+    store = obsdb.ObsDB(db_path)
+    run = store.conn.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
+    if run is None:
+        print(f"没有 run_id={run_id}", file=sys.stderr)
+        return 2
+    if run["status"] != "finished":
+        print(f"{run_id} 状态是 {run['status']}，只重算 finished 的 run", file=sys.stderr)
+        return 2
+
+    cfg = ServiceConfig.load(man.service_config)
+    tok = lg.load_tokenizer(cfg.model)
+    pool = lg.PromptPool.build(tok, tokenizer_id=cfg.model)
+    plan = lg.build_plan(seed=man.seed, rate=man.arrival_rate_rps, duration_s=man.duration_s,
+                         pool=pool, prompt_mix=man.prompt_mix, max_tokens=man.max_tokens,
+                         long_ratio=man.long_ratio)
+
+    out = RESULTS / run_id / "summary.json"
+    old = json.loads(out.read_text(encoding="utf-8")) if out.exists() else {}
+    new = summarise(store, run_id, plan=plan,
+                    manifest_sha=run["manifest_sha256"],
+                    service_info=old.get("service", {}))
+
+    keys = [("by_class", "short.ttft_ms.p95"), ("by_class", "long.ttft_ms.p95"),
+            ("client_lag_ms", "p99"), ("submitted", None), ("success", None)]
+    diffs = []
+    for a, b in keys:
+        o = old.get(a)
+        n = new.get(a)
+        if b:
+            o = (o or {}).get(b)
+            n = (n or {}).get(b)
+        if o != n:
+            diffs.append(f"{a}{'.' + b if b else ''}: {o} -> {n}")
+    if diffs:
+        print("重算后数字变了（说明代码改动影响了指标，不是单纯加字段）：")
+        for d in diffs:
+            print("   ", d)
+        print("原始行没动；先确认是预期的口径变化再提交。")
+    else:
+        print("重算前后关键数字一致（纯加字段）")
+
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(new, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(f"已重写 {out}")
+    store.close()
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="按 manifest 跑一个 run")
     ap.add_argument("--manifest", required=True)
     ap.add_argument("--db", default=str(DEFAULT_DB))
     ap.add_argument("--replay", action="store_true", help="只重建计划比对 hash，不发请求")
+    ap.add_argument("--resummary", metavar="RUN_ID",
+                    help="从库重算该 run 的 summary（不重跑）")
     ap.add_argument("--allow-dirty", action="store_true")
     ap.add_argument("--skip-guard", action="store_true")
     args = ap.parse_args(argv)
@@ -566,6 +624,8 @@ def main(argv: list[str] | None = None) -> int:
     man = Manifest.load(args.manifest)
     if args.replay:
         return replay(man)
+    if args.resummary:
+        return resummary(man, args.resummary, Path(args.db))
     return run_once(man, db_path=Path(args.db), skip_guard=args.skip_guard,
                     allow_dirty=args.allow_dirty)
 

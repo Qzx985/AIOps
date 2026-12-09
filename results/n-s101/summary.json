@@ -19,6 +19,30 @@
   "submitted": 212,
   "success": 212,
   "success_rate": 1.0,
+  "window": {
+    "discard_start_s": 0.0,
+    "load_t0_ns": null,
+    "start_offset_s": null,
+    "kept_n": 212,
+    "dropped_n": 0,
+    "dropped": {
+      "n": 0,
+      "ttft_ms": {
+        "n": 0,
+        "p50": null,
+        "p95": null,
+        "p99": null,
+        "max": null
+      },
+      "client_lag_ms": {
+        "n": 0,
+        "p50": null,
+        "p95": null,
+        "p99": null,
+        "max": null
+      }
+    }
+  },
   "client_lag_ms": {
     "n": 212,
     "p50": 0.037,

@@ -12,13 +12,14 @@ export PYTHONPATH := src
 
 .DEFAULT_GOAL := help
 
-.PHONY: help env serve run replay test clean inject diag eval report
+.PHONY: help env serve run replay accept test clean inject diag eval report
 
 help:
 	@echo "make env                       装环境（幂等，逐步硬门禁）"
 	@echo "make serve                     只起服务（前台，调试用）"
 	@echo "make run MANIFEST=conf/runs/x.yaml   起服务 -> warmup -> 发车 -> 落库 -> 停服务"
 	@echo "make replay MANIFEST=conf/runs/x.yaml  只重建序列并比对 hash（不占 GPU）"
+	@echo "make accept [RUN_ID=x]           G1 判据验收（默认最近一次完成的 run）"
 	@echo "make test                      纯 CPU 自检（schema / writer / loadgen）"
 	@echo "make clean                     清理可重建的缓存（不动观测库）"
 
@@ -45,6 +46,9 @@ run: guard-conf
 replay:
 	@test -n "$(MANIFEST)" || { echo "用法: make replay MANIFEST=conf/runs/<run_id>.yaml"; exit 1; }
 	$(PYTHON) -m p1.run --manifest $(MANIFEST) --replay
+
+accept:
+	$(PYTHON) scripts/s1_accept.py $(if $(RUN_ID),--run-id $(RUN_ID),)
 
 # ---------------------------------------------------------------- 自检
 test:

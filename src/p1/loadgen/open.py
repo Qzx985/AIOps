@@ -16,11 +16,12 @@
    （AGENT.md C 红线：串行发送跑到达率实验）。在飞上限打满时记 `client_overflow`
    并继续按计划推进，不阻塞、不丢序号。
 
-3) **sleep 到点前 1 ms 收手，剩下自旋。** 纯 `asyncio.sleep` 的唤醒误差在
-   WSL 上实测 p99 2.3 ms、最坏 5.3 ms（ADR 0001 D-13），正好会顶到 G1 的 5 ms 线。
-   自旋上限 1 ms，代价是 4 rps 下每秒占用单核 1 ms 量级，可忽略。
-   自旋发生在事件循环里，会推迟其他任务的 SSE 读取最多 1 ms，所以它是**可关的**
-   （`spin_us=0` 退回纯 sleep，验收里两种都跑一遍对比）。
+3) **sleep 到点前 10 ms 收手，剩下自旋。** 纯 `asyncio.sleep` 在空闲事件循环里
+   会晚醒最多约 7 ms（S1 实测 0.5 rps × 60 s：p99 7.33 ms），正好会顶到 G1 的
+   5 ms 线；而自旋窗口只要小于过冲量就毫无作用（1 ms 那组 p99 仍是 4.02 ms）。
+   10 ms 窗口把残余压到 74 µs。代价是每次到达前占用单核 10 ms（3.5 rps 下 3.5%），
+   且自旋发生在目标时刻之前，不推迟后续到达。**它可关**（`spin_us=0`），
+   验收里跑了四种配置做对照。
 
 4) **长短两类由 token 数定义，不由字符数。** prompt 池在构建时用服务端同一个
    tokenizer 实测每条的真实 token 数并记录下来，发送时不再 encode
@@ -306,7 +307,7 @@ class OpenLoop:
         run_id: str,
         max_in_flight: int = 128,
         timeout_s: float = 120.0,
-        spin_us: int = 1000,
+        spin_us: int = 10_000,
         drain_s: float = 30.0,
         t0_ns: int | None = None,
     ) -> None:
@@ -327,8 +328,18 @@ class OpenLoop:
     async def _wait_until(self, target_ns: int) -> None:
         """睡到 target 前 spin_us，然后自旋到点。
 
-        纯 sleep 的唤醒误差在 WSL 上 p99 ≈ 2.3 ms、最坏 5.3 ms（D-13），
-        正好会顶到 G1 的 5 ms 线；自旋 1 ms 足够把它压到 1 ms 以内。
+        为什么自旋窗口是 10 ms 而不是 1 ms（S1 实测，`scripts/s1_lag_probe.py`）：
+        0.5 rps × 60 s、n=34 的四组对比——
+            spin_us=0      p95 4.09  p99 7.33  max 7.33 ms
+            spin_us=1000   p95 3.62  p99 4.02  max 4.02 ms
+            spin_us=5000   p95 0.68  p99 2.34  max 2.34 ms
+            spin_us=10000  p95 0.067 p99 0.074 max 0.074 ms
+        也就是说 `asyncio.sleep` 在空闲事件循环里会晚醒最多约 7 ms；
+        自旋窗口小于过冲量时，醒了就已经迟到，spin 一点用都没有（1 ms 那组就是）。
+        10 ms 覆盖住观测到的最大过冲，残余只剩"spin 退出到打 sent_ns"的几十微秒。
+
+        代价：每次到达前占用事件循环最多 10 ms。3.5 rps 下是 3.5% 占空；
+        且自旋发生在**目标时刻之前**，不会推迟下一条到达（offset 单调递增）。
         """
         spin_ns = self.spin_us * 1000
         while True:
