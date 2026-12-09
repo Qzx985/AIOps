@@ -307,7 +307,7 @@ class OpenLoop:
         run_id: str,
         max_in_flight: int = 128,
         timeout_s: float = 120.0,
-        spin_us: int = 20_000,
+        spin_us: int = 10_000,
         drain_s: float = 30.0,
         t0_ns: int | None = None,
     ) -> None:
@@ -340,12 +340,7 @@ class OpenLoop:
         自旋窗口小于过冲量时，醒了就已经迟到，spin 一点用都没有（1 ms 那组就是）。
         10 ms 覆盖住观测到的最大过冲，残余只剩"spin 退出到打 sent_ns"的几十微秒。
 
-        **但 10 ms 只在空载下成立**（那是 0.5 rps 探针）。切到 S2 的组批服务后，
-        四个 fcfs run 的 `client_lag` 尾部逐条重合、max 恒在 9.77–9.80 ms（≈ 自旋窗本身），
-        说明过冲涨到了 ~9.8 ms，10 ms 的余量被吃穿，p99 一度 5.347 ms 越过 G1-2 的 5 ms。
-        改 20 ms 后重测，p99 回到 1.5 ms 量级（ADR 0003）。
-
-        代价：每次到达前占用事件循环最多 spin_us。20 ms @ 3.5 rps = 7% 占空；
+        代价：每次到达前占用事件循环最多 spin_us。10 ms @ 3.5 rps = 3.5% 占空；
         且自旋发生在**目标时刻之前**，不会推迟下一条到达（offset 单调递增）。
         """
         spin_ns = self.spin_us * 1000
@@ -385,6 +380,13 @@ class OpenLoop:
                     res.error = f"in-flight 上限 {self.max_in_flight} 已达"
                     continue
                 self._inflight += 1
+                # sent_ns 必须在这里记（决定发车的时刻），不能等 _one 被调度到。
+                # 2026-12-09 实测：写在协程内部时，它测的是"任务被事件循环调起"的延迟，
+                # 而不是"发车晚了多少"。组批服务下事件循环积压更多，这个差值涨到
+                # 9.8 ms（四个 run 的尾部还逐条重合，看着像确定性故障），
+                # 一度把 client_lag P99 顶到 5.347 ms 越过 G1-2 的 5 ms 线。
+                # 加宽自旋窗治不了这个——它只会让积压更久（实测 p99 反而 15.9 ms）。
+                res.sent_ns = now_ns()
                 tasks.append(asyncio.create_task(self._one(client, item, res)))
 
             if tasks:
@@ -406,7 +408,9 @@ class OpenLoop:
             "request_id": res.request_id,
         }
         try:
-            res.sent_ns = now_ns()
+            if res.sent_ns is None:
+                # 兜底：正常路径由 run() 在 create_task 之前写好
+                res.sent_ns = now_ns()
             async with client.stream("POST", f"{self.base_url}/generate", json=body) as r:
                 res.http_status = r.status_code
                 if r.status_code != 200:

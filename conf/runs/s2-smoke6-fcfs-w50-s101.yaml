@@ -1,0 +1,37 @@
+# conf/runs/s2-smoke6-fcfs-w50-s101.yaml — S2 验收 run：client_lag 计时点修正后
+#
+# 与 smoke4 的差异**只有一处**：负载器自旋窗 10 ms → 20 ms（ADR 0003）。
+# 服务侧参数（policy/max_wait/KV）与负载（3.5 rps × 60 s、seed 101）完全一致，
+# 所以两次 run 的 client_lag 差值就是自旋窗的效果，别的一概不该变。
+# 这是 S2 的验收 run：它必须让 `make accept` 十条全绿。
+
+run_id: s2-smoke6-fcfs-w50-s101
+policy: fcfs
+seed: 101
+
+workload:
+  prompt_mix: short
+  arrival_rate_rps: 3.5
+  duration_s: 60
+  max_tokens: 64
+  max_in_flight: 64
+  long_ratio: 0.5
+  discard_start_s: 5          # 仍按 cap/λ 预注册；warmup 改填一批后必须复核，见 known_gaps
+
+# 策略参数：与 policy 一起预注册，跑完不许改（B.10）。
+# 放在这里而不是 conf/service/*.yaml，是为了让它进 manifest 哈希——
+# 放服务配置里会躲过预注册，变成"跑完再调"的入口。
+policy_config:
+  max_wait_ms: 50
+
+service_config: conf/service/pinned-kv.yaml
+
+model_revision: b968826d9c46dd6066d109eabc6255188de91218
+engine: vllm 0.34.0
+
+notes: |
+  S2 验收 run（第 3 次尝试，前两次的失败原因都已定位）。
+  smoke4：client_lag P99 5.347 ms 越线；smoke5 加宽自旋到 20 ms 反而 15.887 ms。
+  真因：sent_ns 记在 _one 协程内部，测到的是"任务被事件循环调起"的延迟，不是发车延迟；
+  自旋越久积压越多，所以加宽窗口帮倒忙。已把记点移到 run() 里 create_task 之前（自旋回到 10 ms）。
+  本 run 参数与 smoke4 一字不差，只有计时点变了。

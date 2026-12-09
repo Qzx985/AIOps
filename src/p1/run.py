@@ -346,6 +346,16 @@ def summarise(store: obsdb.ObsDB, run_id: str, *, plan: lg.Plan,
     by_class, lags, engine_qw = collect(steady)
     _, dropped_lags, _ = collect(dropped)
 
+    # 真到达延迟（PLAN §7 的口径：arrived_at − planned_at）。
+    # client_lag 测的是"发车晚了多少"，这里测的是"到服务端晚了多少"——
+    # 差额就是建连 + accept + 网络。两个数一起报，client_lag 才遮不住东西。
+    # 两侧都是 perf_counter_ns（同机同 CLOCK_MONOTONIC），可直接相减（B.6）。
+    arrival_lags = [
+        (r["arrived_ns"] - r["planned_ns"]) / 1e6
+        for r in steady
+        if r["arrived_ns"] is not None and r["planned_ns"] is not None
+    ]
+
     def series(recs: list[dict[str, Any]], key: str) -> list[float]:
         return [float(x[key]) for x in recs if x.get(key) is not None]
 
@@ -430,6 +440,7 @@ def summarise(store: obsdb.ObsDB, run_id: str, *, plan: lg.Plan,
             "dropped": dropped_block,
         },
         "client_lag_ms": _stats(lags),
+        "arrival_lag_ms": _stats(arrival_lags),
         "engine_queue_wait_ms": _stats(engine_qw),
         "by_class": blocks,
         "batches": batch_block,
