@@ -492,17 +492,28 @@ def percentile(values: Iterable[float], q: float) -> float | None:
 
 async def warmup(base_url: str, pool: PromptPool, *, n: int = 1,
                  max_tokens: int = 8) -> list[dict[str, Any]]:
-    """首请求有 10–70 ms 一次性开销（ADR 0001 D-10），每 run 开头必须剔除。"""
-    out = []
+    """首请求有 10–70 ms 一次性开销（ADR 0001 D-10），每 run 开头必须剔除。
+
+    **必须并发发**（S2 收尾修正）：原实现是 `for` 循环里一条一条 `await` 到 `done`，
+    于是 n=15 变成 15 次 batch=1，只暖了 batch=1 的路径——与"warmup 填满一批"的
+    决定正好相反。证据：smoke6 的 trace 比库里多出 15 个批（那 15 条 warmup 各自成批）。
+    并发发之后服务端的 max_wait 会把它们收进同一批，才真的暖到 batch=n。
+
+    warmup 行仍标 is_warmup=1 且不进统计（D-10），只是它们现在属于同一批。
+    """
+    p = pool.short[0]
+
+    async def one(client: httpx.AsyncClient, k: int) -> dict[str, Any] | None:
+        body = {"prompt": p.text, "max_tokens": max_tokens,
+                "request_id": f"warmup-{k}"}
+        async with client.stream("POST", f"{base_url}/generate", json=body) as r:
+            async for line in r.aiter_lines():
+                if line.startswith("data: "):
+                    ev = json.loads(line[6:])
+                    if ev.get("type") == "done":
+                        return ev
+        return None
+
     async with httpx.AsyncClient(timeout=120.0) as client:
-        for i in range(n):
-            p = pool.short[0]
-            body = {"prompt": p.text, "max_tokens": max_tokens,
-                    "request_id": f"warmup-{i}"}
-            async with client.stream("POST", f"{base_url}/generate", json=body) as r:
-                async for line in r.aiter_lines():
-                    if line.startswith("data: "):
-                        ev = json.loads(line[6:])
-                        if ev.get("type") == "done":
-                            out.append(ev)
-    return out
+        got = await asyncio.gather(*[one(client, i) for i in range(n)])
+    return [g for g in got if g is not None]
