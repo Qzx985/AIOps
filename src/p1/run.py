@@ -145,6 +145,13 @@ def check_env(man: Manifest) -> dict[str, Any]:
             problems.append(f"manifest.engine={man.engine} 与实际 {actual} 不一致")
     if man.policy not in ("passthrough", "fcfs", "budget"):
         problems.append(f"未知 policy {man.policy}")
+    # S2 起组批策略由服务配置决定：两边不一致说明标签与实物不是一回事，
+    # 会让"policy=fcfs 的 run"实际跑成 passthrough，是最难发现的一类造假。
+    cfg_policy = getattr(cfg, "policy", "passthrough")
+    if man.policy != cfg_policy:
+        problems.append(
+            f"manifest.policy={man.policy} 与 {man.service_config} 的 "
+            f"policy={cfg_policy} 不一致")
     if problems:
         raise RuntimeError("；".join(problems))
     return {"service_config": cfg, "engine_version": _engine_version()}

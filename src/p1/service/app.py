@@ -26,6 +26,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from p1.metrics import timing
+from p1.service.batcher import BarrierBatcher
 from p1.service.config import ServiceConfig
 from p1.service.engine import EngineService
 
@@ -48,6 +49,8 @@ class ReqRecord:
     processing_start_ns: int | None = None
     first_token_ns: int | None = None
     finish_ns: int | None = None
+    # 组批（S2）：由组批器写入，整批共用同一个 batch_id 与 processing_start
+    batch_id: str | None = None
     # 单列的量
     prompt_tokens: int | None = None
     tokenize_ms: float | None = None
@@ -85,14 +88,26 @@ async def lifespan(app: FastAPI):
     app.state.session_dir = session_dir
     app.state.trace_fp = open(session_dir / "requests.jsonl", "w", encoding="utf-8")
     app.state.trace_lock = asyncio.Lock()
+    app.state.batch_fp = open(session_dir / "batches.jsonl", "w", encoding="utf-8")
     app.state.admit_q = asyncio.Queue()
     app.state.running = set()
 
     app.state.engine = await EngineService.create(cfg)
     print(f"[startup] engine ready in {app.state.engine.startup_seconds}s", flush=True)
     print(f"[startup] traces -> {session_dir}", flush=True)
+    print(f"[startup] policy={cfg.policy} max_num_seqs={cfg.max_num_seqs}", flush=True)
 
-    dispatcher = asyncio.create_task(_dispatch_loop(app), name="dispatcher")
+    # S2：组批权在服务层（D6）。passthrough 保留 S1 语义，只用于回归对照。
+    batcher = BarrierBatcher(
+        engine=app.state.engine,
+        admit_q=app.state.admit_q,
+        max_num_seqs=cfg.max_num_seqs,
+        spawn=lambda rec, col: _run_one(app, rec, col),
+        policy=cfg.policy,
+        on_batch=lambda meta: _persist_batch(app, meta),
+    )
+    app.state.batcher = batcher
+    dispatcher = asyncio.create_task(batcher.run(), name="batcher")
     app.state.dispatcher = dispatcher
 
     try:
@@ -105,27 +120,19 @@ async def lifespan(app: FastAPI):
             pass
         await app.state.engine.shutdown()
         app.state.trace_fp.close()
+        app.state.batch_fp.close()
 
 
-async def _dispatch_loop(app: FastAPI) -> None:
-    """准入队列 -> 引擎。S2 用 barrier 组批器替换本函数。"""
-    q: asyncio.Queue = app.state.admit_q
-    while True:
-        rec: ReqRecord = await q.get()
-        rec.processing_start_ns = now_ns()
-        task = asyncio.create_task(_run_one(app, rec))
-        app.state.running.add(task)
-        task.add_done_callback(app.state.running.discard)
+async def _run_one(app: FastAPI, rec: ReqRecord, collector: Any) -> None:
+    """读一条请求到结束。组批器已经替我们把它交进引擎，这里只管读。
 
-
-async def _run_one(app: FastAPI, rec: ReqRecord) -> None:
+    S2 起入参是引擎返回的 collector（barrier 提交的产物），不再是 `engine.stream()`；
+    五段打点的位置与语义一字未改（processing_start 由组批器在提交时刻统一写入）。
+    """
     engine: EngineService = app.state.engine
     last_text = ""
     try:
-        async for out in engine.stream(
-            rec.prompt_ids, rec.prompt_text, rec.max_tokens, rec.request_id,
-            temperature=rec.temperature,
-        ):
+        async for out in engine.stream_collector(collector):
             seq = out.outputs[0] if out.outputs else None
             if seq is not None and rec.first_token_ns is None and len(seq.token_ids) > 0:
                 rec.first_token_ns = now_ns()
@@ -167,6 +174,7 @@ def _build_row(rec: ReqRecord) -> dict[str, Any]:
     points = timing.engine_points(rec.engine_metrics)
     return {
         "request_id": rec.request_id,
+        "batch_id": rec.batch_id,
         **raw,
         "prompt_tokens": rec.prompt_tokens,
         "tokenize_ms": rec.tokenize_ms,
@@ -188,6 +196,19 @@ async def _persist(app: FastAPI, rec: ReqRecord) -> None:
     async with app.state.trace_lock:
         fp = app.state.trace_fp
         fp.write(json.dumps(row, ensure_ascii=False) + "\n")
+        fp.flush()
+
+
+async def _persist_batch(app: FastAPI, meta: Any) -> None:
+    """批次账本落到与 requests.jsonl 同目录的 batches.jsonl。
+
+    S2 第 1 步只落文件、不落库：`requests.batch_id` 有 (run_id,batch_id) 复合外键，
+    要写库就必须先写 batches 行——那是第 4 步（ledger 落库）的事，
+    这一步先把边界数据拿到手，跑 G2 的探针。
+    """
+    async with app.state.trace_lock:
+        fp = app.state.batch_fp
+        fp.write(json.dumps(meta.to_json(), ensure_ascii=False) + "\n")
         fp.flush()
 
 
@@ -260,6 +281,7 @@ def build_app(config_path: str | None = None) -> FastAPI:
                     final = {
                         "type": "done",
                         "request_id": rec.request_id,
+                        "batch_id": rec.batch_id,
                         # 五段原始点（B.7：五段必须真实落库）。S1 第 2 步起回带，
                         # 从派生 ms 反推原始 ns 是不可能的，所以只能在这里给。
                         "arrived_ns": rec.arrived_ns,

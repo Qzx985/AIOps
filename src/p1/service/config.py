@@ -30,6 +30,12 @@ class ServiceConfig:
     disable_log_stats: bool = False
     seed: int = 0
     trust_remote_code: bool = False
+    # S2：组批策略由服务层决定（D6）。passthrough = S1 语义，只用于回归对照。
+    policy: str = "passthrough"
+    # S2：KV 池钉死。不设时靠 gpu_memory_utilization 反推，run 之间会漂
+    # （2026-12-09 实测同一配置两次跑 20,992 vs 5,120 token，差 4 倍），
+    # 而"批上限"直接由它决定，所以 S2 起必须钉死（ADR 0001 D-9/D-13）。
+    kv_cache_memory_bytes: int | None = None
     host: str = "127.0.0.1"
     port: int = 8000
     trace_dir: str = "artifacts/traces"
@@ -50,7 +56,7 @@ class ServiceConfig:
         return cfg
 
     def engine_kwargs(self) -> dict[str, Any]:
-        return {
+        kw: dict[str, Any] = {
             "model": self.model,
             "dtype": self.dtype,
             "gpu_memory_utilization": self.gpu_memory_utilization,
@@ -63,6 +69,11 @@ class ServiceConfig:
             "seed": self.seed,
             "trust_remote_code": self.trust_remote_code,
         }
+        if self.kv_cache_memory_bytes is not None:
+            # 只在显式给了值时才传：None 与"不传"在 vLLM 里等价，
+            # 但传 None 会让 /info 里出现一个看似"配置过"的字段。
+            kw["kv_cache_memory_bytes"] = self.kv_cache_memory_bytes
+        return kw
 
     def trace_path(self) -> Path:
         return _resolve(self.trace_dir)
