@@ -1,0 +1,52 @@
+# conf/service/pinned-kv-budget.yaml — 与 pinned-kv.yaml 只差 policy：fcfs → budget
+#
+# 为什么另开一个文件而不是改 default.yaml：
+# AGENT.md B.11「conf/ 里的数字一旦写入并 commit，就只能新增版本，不许原地改」。
+# default.yaml 是 S0/S1 的物证（n-s101 就是拿它跑的），必须原样留着。
+#
+# 与 default.yaml 的差异只有两项：policy 与 kv_cache_memory_bytes。
+# 其余参数一字未动，全部沿用 S0 实测值（PLAN §3）。
+
+model: /home/administrator/models/Qwen3-8B
+model_revision: b968826d9c46dd6066d109eabc6255188de91218
+dtype: bfloat16
+gpu_memory_utilization: 0.85
+max_model_len: 2048
+max_num_batched_tokens: 16384
+max_num_seqs: 15
+enable_prefix_caching: false
+enable_chunked_prefill: false
+disable_log_stats: false
+seed: 0
+trust_remote_code: false
+
+host: 127.0.0.1
+port: 8000
+trace_dir: artifacts/traces
+
+# S2：组批权在服务层（PLAN D6）。manifest 的 policy 必须与这里一致，
+# 否则 run.py 的 check_env 会拒绝开跑（防止"标签写 fcfs、实际跑 budget"）。
+#
+# 为什么单开一个文件而不是让 manifest 覆盖 policy：
+# policy 决定服务行为，属于"服务配置"的一部分，它的哈希要能被 provenance 追到。
+# 只允许 manifest 覆盖策略参数（max_wait_ms / starvation_n），不许覆盖 policy，
+# 否则 conf 哈希与实跑行为会脱钩。
+policy: budget
+
+# KV 池钉死（ADR 0001 D-9/D-13 要求在 S3 前处理，S2 的 G2 判据已经依赖它）
+#
+# 实测教训（2026-12-09，同一台机器、同一配置、相隔 2 分钟）：
+#   第 2 轮 GPU KV cache size = 20,992 tokens（328 blocks）
+#   第 3 轮 GPU KV cache size =  5,120 tokens（ 80 blocks）  ← 差 4 倍
+# 直接后果：15×1010 token 的长批在第 3 轮被拆成 [4,4,4,3] 四波、极差 6.8 s，
+# 看上去像"屏障失效"，实际是 KV 装不下。批上限因此从常量退化成观测量。
+#
+# 取值推导（不用拍脑袋，按实测口径算）：
+#   每 token KV = 2 × 36 层 × 8 kv_heads × 128 head_dim × 2 B = 147,456 B = 144 KiB
+#   每 block    = 64 token × 147,456 B = 9,437,184 B
+#   目标 328 blocks（= S0/S1 记录的 20,992 token，口径可直接对齐历史数字）
+#   328 × 9,437,184 = 3,095,396,352 B
+#
+# 选 20,992 而不是更大的池：S0/S1 全部容量数字都基于它，
+# 换一个容量会让"15 条 × 202 tok 能进一批"这类结论失去可比性。
+kv_cache_memory_bytes: 3095396352

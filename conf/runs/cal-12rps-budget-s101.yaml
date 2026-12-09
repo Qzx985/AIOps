@@ -28,7 +28,7 @@ policy_config:
   max_wait_ms: 50
   starvation_n: 3
 
-service_config: conf/service/pinned-kv.yaml
+service_config: conf/service/pinned-kv-budget.yaml
 
 model_revision: b968826d9c46dd6066d109eabc6255188de91218
 engine: vllm 0.34.0
