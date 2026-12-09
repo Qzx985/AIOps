@@ -1,0 +1,43 @@
+# conf/runs/s3-pilot-mixed-fcfs-cap-s101.yaml — S3 pilot：fcfs 臂的容量探针
+#
+# 目的（只有两个，不用于统计推断）：
+#   1) 加了 batch_target=8 之后，fcfs 的容量还剩多少（S2 的 5.5–5.9 rps 是 batch=1 下测的）；
+#   2) 批大小到底能不能到 8，token 预算有没有被咬住。
+#
+# 为什么用 10 rps：两版容量都远低于它（S2 的 fcfs 是 5.9，加了攒批只会更低），
+# 保证整段都在过载区——容量 = 首提交→末完成窗口内的完工数 / 窗口时长。
+# 30 s 是为了别把 300 条全堆成 timeout；排空 30 s（drain_s 默认）足够读完仍在飞的。
+#
+# 为什么 max_in_flight 抬到 512：64 会在过载档把请求丢成 client_overflow，
+# 那是客户端放弃、不是服务端容量不足，会把容量判低（S2 的 cal-6 注释踩过这个坑）。
+#
+# 这是 exploratory，不是 m-* 实验数据；正式三档由 pilot 结果决定后另写 manifest。
+
+run_id: s3-pilot-mixed-fcfs-cap-s101
+policy: fcfs
+seed: 101
+
+workload:
+  prompt_mix: mixed
+  arrival_rate_rps: 10
+  duration_s: 30
+  max_tokens: 64
+  max_in_flight: 512
+  long_ratio: 0.5
+  # 规则不变：ceil(max_num_seqs/λ) = ceil(15/10) = 2 s
+  discard_start_s: 2
+
+policy_config:
+  max_wait_ms: 50
+  # S3 的杠杆：等够 8 个空槽才发车（ADR 0004 D-18）
+  batch_target: 8
+
+service_config: conf/service/pinned-kv.yaml
+
+model_revision: b968826d9c46dd6066d109eabc6255188de91218
+engine: vllm 0.34.0
+
+notes: |
+  pilot 1/2：fcfs + batch_target=8 的容量探针。看三件事：
+  批大小均值是否到 8、fill_ratio、首提交→末完成的吞吐。
+  不判 G3，不进 S3 报告的数字表。

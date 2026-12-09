@@ -1,0 +1,39 @@
+# conf/runs/s3-pilot-mixed-budget-cap-s101.yaml — S3 pilot：budget 臂的容量探针
+#
+# 与 fcfs 探针**只差 policy 与 token_budget**，其余一字不动，否则容量差不能归因到策略。
+#
+# 预期（跑之前写下，跑完对照）：
+#   - mixed 档均值 ≈ 650 token/条，2,048 预算能装 3 条（1,950），第 4 条退回；
+#   - 所以批大小 ≈ 3，比 fcfs 的 8 小 2.7 倍；
+#   - 批小 → 单批 decode 的并行度低 → 容量大概率低于 fcfs。
+# 若实测批大小仍是 8（预算没咬住）或容量与 fcfs 相同，说明解耦没生效，停下来查。
+
+run_id: s3-pilot-mixed-budget-cap-s101
+policy: budget
+seed: 101
+
+workload:
+  prompt_mix: mixed
+  arrival_rate_rps: 10
+  duration_s: 30
+  max_tokens: 64
+  max_in_flight: 512
+  long_ratio: 0.5
+  discard_start_s: 2
+
+policy_config:
+  max_wait_ms: 50
+  batch_target: 8
+  # S3 的杠杆：服务层预算 2,048（引擎闸门仍是 16,384，ADR 0004 D-19）
+  token_budget: 2048
+  starvation_n: 3
+
+service_config: conf/service/pinned-kv-budget.yaml
+
+model_revision: b968826d9c46dd6066d109eabc6255188de91218
+engine: vllm 0.34.0
+
+notes: |
+  pilot 2/2：budget + batch_target=8 + token_budget=2048 的容量探针。
+  关键看 n_skipped / n_aged_promoted 是否 >0（预算真的咬了），
+  以及 used_tokens 是否贴着 1,950 而不是 5,200。
