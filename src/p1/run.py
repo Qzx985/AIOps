@@ -213,21 +213,36 @@ def _tail(p: Path, n: int = 40) -> str:
         return "<读不到日志>"
 
 
-def stop_service(proc: subprocess.Popen, timeout_s: float = 30.0) -> None:
+def stop_service(proc: subprocess.Popen, timeout_s: float = 45.0) -> None:
+    """优雅关停：先 SIGINT 给**主进程**，让它走 FastAPI lifespan 的
+    `engine.shutdown()`；实在不退再 SIGTERM/SIGKILL 整个进程组。
+
+    踩过的坑：一开始直接 `killpg(SIGTERM)`，EngineCore 子进程被当场打死，
+    主进程的 AsyncLLM.output_handler 随后抛 `EngineDeadError`，日志里留一条
+    ERROR —— 数据没问题，但"一条命令起停"收工时带着一条假故障，S4 做故障
+    诊断时会被它误导。SIGINT 是 uvicorn 认的优雅退出信号。
+    """
     if proc.poll() is not None:
         return
     try:
-        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        os.kill(proc.pid, signal.SIGINT)
     except Exception:  # noqa: BLE001
         proc.terminate()
     try:
         proc.wait(timeout=timeout_s)
     except subprocess.TimeoutExpired:
         try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
         except Exception:  # noqa: BLE001
-            proc.kill()
-        proc.wait(timeout=10)
+            proc.terminate()
+        try:
+            proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except Exception:  # noqa: BLE001
+                proc.kill()
+            proc.wait(timeout=10)
     fp = getattr(proc, "_log_fp", None)
     if fp is not None:
         fp.close()

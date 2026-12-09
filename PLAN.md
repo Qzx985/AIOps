@@ -112,7 +112,7 @@
 - [x] `src/p1/observe/schema.sql`（7 张表）
 - [x] SQLite writer + `runs` 落库
 - [x] open-loop 负载器（泊松到达、长短两类、固定 seed、预 tokenize）
-- [ ] `make run` + manifest 校验（`git diff --quiet conf/`）
+- [x] `make run` + manifest 校验（`git diff --quiet conf/`）
 - [ ] `make replay` 序列 hash 校验
 - [ ] `make accept` 验收脚本
 - [ ] `client_lag` 分布检查
@@ -243,6 +243,7 @@ D:\AIOps\
 | 12-09 | S1 | 清单 1 完成：`src/p1/observe/schema.sql` 7 张表（STRICT、外键、状态枚举、账本触发器），`scripts/s1_verify_schema.py` 20/20 PASS。口径：只存原始量不建派生列（B.8）、actions 一行=一次状态迁移（B.15） | G1 未过（S1 2/7） | — | S1 第 2 步：SQLite writer + runs 落库 |
 | 12-09 | S1 | 清单 2 完成：`observe/db.py`（版本闸/WAL/事务）+ `observe/writer.py`（provenance/行构造/契约校验），`scripts/s1_verify_writer.py` 33/33 PASS。**SSE `done` 事件补五个原始 ns + `engine_metrics_s`**（原先只有派生 ms，B.7 的"五段真实落库"无从谈起）。schema v1 两处修订：planned_ns 与 arrived_ns 放开为可空，status 增 `client_overflow`（负载器丢弃≠服务端拒收，且不进分母） | G1 未过（S1 2/7） | — | S1 第 3 步：正式 open-loop 负载器 |
 | 12-09 | S1 | 清单 3 完成：`loadgen/open.py`（计划先行 → 照单发车；泊松间隔；长短两档 prompt 池按 token 数建，预 tokenize 后不再 encode；自旋 1 ms 到点）+ `scripts/s1_verify_loadgen.py` 18/18 PASS。同 seed 序列 hash `adfe0961…` 可复现、换 seed 变；30 s @3.5 rps 对假服务跑 103 条全 success，`client_lag` p50 0.048 / p99 1.335 ms（G1 的 5 ms 线有余量）；纯 sleep 对照 p99 1.789 ms。记录已能整批入库并在库里重算 lag/ttft | G1 未过（S1 3/7） | — | S1 第 4 步：`make run` + manifest 校验 |
+| 12-09 | S1 | 清单 4 完成：`make run` 端到端跑通 **n-s101**（212 条全 success，ttft p50 119.9 / p95 211.5 / p99 632.9 ms，lag p99 1.17 ms，SLO 250 PASS，git_dirty=0，213 行落库含 1 条 warmup）。**发现两个真问题**：①关停顺序——`killpg(SIGTERM)` 直接打死 EngineCore，主进程 output_handler 抛 `EngineDeadError`；改为先给主进程 SIGINT 走 lifespan，验证 26.2 s 启动 / 3.3 s 干净停止 / 0 ERROR。②3 s 冷启动堆积：5 条请求 ttft 487–700 ms，对应 `engine.queue_wait` 362–559 ms，而服务侧 queue_wait 仅 0.05 ms——再次证明"是否排队只能看 engine.queue_wait"；S3 需决定丢弃前 N 秒还是单独归因 | G1 未过（S1 4/7） | — | S1 第 5 步：`make replay` 序列 hash 校验 |
 
 > 每次收工追加一行。跨会话接手时，只看本表最后一行 + §5 未勾选的项。
 
