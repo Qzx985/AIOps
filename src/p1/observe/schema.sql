@@ -42,9 +42,13 @@
 --   v1 修订（S1 第 4 步）：runs.policy 的 'serial' 改名 'passthrough'。
 --     理由：'serial' 会与"客户端串行发送"这条红线撞名；本意是"服务层不组批直通"。
 --     仍无任何库实例被创建过，不升 user_version。
+--   v2（S1 第 5 步）：runs 增 discard_start_s / load_t0_ns —— 稳态窗口规则。
+--     这一版有库实例（n-s101 已落库），所以正式升版本号，并提供 v1→v2 加法迁移
+--     （db.migrate：ALTER TABLE ADD COLUMN，不动既有行）。n-s101 迁移后
+--     discard_start_s=0，即"该 run 没有启用丢弃窗口"，与它当时的实跑方式一致。
 -- ============================================================================
 
-PRAGMA user_version = 1;
+PRAGMA user_version = 2;
 
 -- ---------------------------------------------------------------- 1. runs
 -- 一个 run = 一份 manifest 的一次执行（AGENT.md B.5）。
@@ -72,6 +76,14 @@ CREATE TABLE IF NOT EXISTS runs (
     seed                INTEGER NOT NULL,
     prompt_mix          TEXT    NOT NULL CHECK (prompt_mix IN ('short', 'mixed', 'long')),
     duration_s          REAL    NOT NULL CHECK (duration_s > 0),
+    -- 稳态窗口（v2）：开环泊松从空系统起跑，前若干秒并发会爬到 max_num_seqs
+    -- 从而形成"冷启动堆积"（n-s101 实测：t≈3.2 s 的 5 条 ttft 487–700 ms，
+    -- engine.queue_wait 362–559 ms）。丢多少秒必须预注册在 manifest 里，
+    -- 不是跑完再截断；丢掉的请求仍留在 requests 表，只不进稳态统计。
+    discard_start_s     REAL    NOT NULL DEFAULT 0 CHECK (discard_start_s >= 0),
+    -- 负载器实际起跑时刻（计划 t0）。窗口 = [load_t0_ns + discard_start_s, ∞)。
+    -- 不用 min(planned_ns) 反推：t0 是 run 的属性，不该从数据里猜。
+    load_t0_ns          INTEGER,
     -- 环境（AGENT.md A.3：换了就是新实验组，必须留痕）
     model               TEXT    NOT NULL,
     model_revision      TEXT    NOT NULL,

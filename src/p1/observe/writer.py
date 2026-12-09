@@ -110,6 +110,7 @@ def build_run_spec(
     model: str,
     model_revision: str,
     dtype: str,
+    discard_start_s: float = 0.0,
     warmup_count: int = 0,
     notes: str | None = None,
     repo: Path = REPO_ROOT,
@@ -137,6 +138,7 @@ def build_run_spec(
         model_revision=model_revision,
         engine_version=engine_version(),
         dtype=dtype,
+        discard_start_s=discard_start_s,
         warmup_count=warmup_count,
         notes=notes,
     )

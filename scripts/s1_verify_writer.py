@@ -92,8 +92,9 @@ def main() -> int:
 
     # ---------------------------------------------------------------- 1 建库与版本闸
     store = obsdb.ObsDB(dbfile)
-    check("空库自动建表，user_version=1",
-          obsdb.schema_version(store.conn) == 1, f"v{obsdb.schema_version(store.conn)}")
+    check("空库自动建表，user_version=当前版本",
+          obsdb.schema_version(store.conn) == obsdb.SCHEMA_VERSION,
+          f"v{obsdb.schema_version(store.conn)}")
     check("连接是 WAL 模式",
           store.conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal")
     check("外键是打开的",
@@ -113,7 +114,7 @@ def main() -> int:
         "run_id: t-writer\nseed: 101\narrival_rate_rps: 3.5\n"
         "# 自检用假 manifest，不代表任何实验\n", encoding="utf-8")
     spec = build_run_spec(
-        run_id="t-writer", policy="serial", arrival_rate_rps=3.5, seed=101,
+        run_id="t-writer", policy="passthrough", arrival_rate_rps=3.5, seed=101,
         prompt_mix="short", duration_s=60.0, manifest_path=str(manifest),
         model="Qwen3-8B", model_revision="b968826", dtype="bfloat16",
         warmup_count=1,

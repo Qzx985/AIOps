@@ -54,7 +54,7 @@ MANIFEST_KEYS = {
 }
 WORKLOAD_KEYS = {
     "prompt_mix", "arrival_rate_rps", "duration_s", "max_tokens",
-    "max_in_flight", "long_ratio",
+    "max_in_flight", "long_ratio", "discard_start_s",
 }
 
 
@@ -69,6 +69,7 @@ class Manifest:
     max_tokens: int
     max_in_flight: int
     long_ratio: float
+    discard_start_s: float
     service_config: str
     model_revision: str
     engine: str
@@ -105,6 +106,7 @@ class Manifest:
             max_tokens=int(wl["max_tokens"]),
             max_in_flight=int(wl["max_in_flight"]),
             long_ratio=float(wl.get("long_ratio", 0.5)),
+            discard_start_s=float(wl.get("discard_start_s", 0.0)),
             service_config=str(raw.get("service_config", "conf/service/default.yaml")),
             model_revision=str(raw.get("model_revision", "")),
             engine=str(raw.get("engine", "")),
@@ -266,25 +268,40 @@ def _stats(values: list[float]) -> dict[str, Any]:
 def summarise(store: obsdb.ObsDB, run_id: str, *, plan: lg.Plan,
               manifest_sha: str, service_info: dict[str, Any]) -> dict[str, Any]:
     rows = store.raw_requests(run_id)           # 默认剔除 warmup
+    run = store.conn.execute(
+        "SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+
+    # 计数用**全部**请求（分母 = 提交数，B.9）；延迟统计只用稳态窗口。
     counts: dict[str, int] = {}
     for r in rows:
         counts[r["status"]] = counts.get(r["status"], 0) + 1
     submitted = sum(v for k, v in counts.items() if k != "client_overflow")
     success = counts.get("success", 0)
 
-    by_class: dict[str, list[dict[str, Any]]] = {"short": [], "long": []}
-    lags: list[float] = []
-    engine_qw: list[float] = []
-    for r in rows:
-        derived = timing.derive(dict(r))
-        by_class[r["prompt_class"]].append(derived)
-        if derived["client_lag_ms"] is not None:
-            lags.append(derived["client_lag_ms"])
-        if r["engine_metrics_json"]:
-            em = json.loads(r["engine_metrics_json"])
-            seg = timing.engine_segments(em, r["arrived_ns"])
-            if seg.get("queue_wait_ms") is not None:
-                engine_qw.append(seg["queue_wait_ms"])
+    first_planned = min((r["planned_ns"] for r in rows if r["planned_ns"] is not None),
+                        default=None)
+    window_start = timing.steady_window_start_ns(
+        run["load_t0_ns"], run["discard_start_s"], first_planned)
+    steady = [r for r in rows if timing.in_steady_window(r["planned_ns"], window_start)]
+    dropped = [r for r in rows if not timing.in_steady_window(r["planned_ns"], window_start)]
+
+    def collect(recs: list[Any]) -> tuple[dict[str, list[dict[str, Any]]], list[float], list[float]]:
+        by_class: dict[str, list[dict[str, Any]]] = {"short": [], "long": []}
+        lags: list[float] = []
+        engine_qw: list[float] = []
+        for r in recs:
+            derived = timing.derive(dict(r))
+            by_class[r["prompt_class"]].append(derived)
+            if derived["client_lag_ms"] is not None:
+                lags.append(derived["client_lag_ms"])
+            if r["engine_metrics_json"]:
+                seg = timing.engine_segments(json.loads(r["engine_metrics_json"]), r["arrived_ns"])
+                if seg.get("queue_wait_ms") is not None:
+                    engine_qw.append(seg["queue_wait_ms"])
+        return by_class, lags, engine_qw
+
+    by_class, lags, engine_qw = collect(steady)
+    _, dropped_lags, _ = collect(dropped)
 
     def series(recs: list[dict[str, Any]], key: str) -> list[float]:
         return [float(x[key]) for x in recs if x.get(key) is not None]
@@ -298,8 +315,12 @@ def summarise(store: obsdb.ObsDB, run_id: str, *, plan: lg.Plan,
             "decode_rate_tok_s": _stats(series(recs, "decode_rate_tok_s")),
         }
 
-    run = store.conn.execute(
-        "SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+    dropped_block = {
+        "n": len(dropped),
+        "ttft_ms": _stats(series([timing.derive(dict(r)) for r in dropped], "ttft_ms")),
+        "client_lag_ms": _stats(dropped_lags),
+    }
+
     slo = yaml.safe_load((REPO / "conf/slo.yaml").read_text(encoding="utf-8"))
     target = float(slo["slo"]["short_p95_ttft_ms"])
     p95 = blocks["short"]["ttft_ms"]["p95"]
@@ -322,6 +343,16 @@ def summarise(store: obsdb.ObsDB, run_id: str, *, plan: lg.Plan,
         "submitted": submitted,
         "success": success,
         "success_rate": round(success / submitted, 4) if submitted else None,
+        # 稳态窗口：丢掉的段仍然单独报出来，不进 by_class / SLO，也不删数据
+        "window": {
+            "discard_start_s": run["discard_start_s"],
+            "load_t0_ns": run["load_t0_ns"],
+            "start_offset_s": (round((window_start - run["load_t0_ns"]) / 1e9, 3)
+                               if run["load_t0_ns"] is not None and window_start else None),
+            "kept_n": len(steady),
+            "dropped_n": len(dropped),
+            "dropped": dropped_block,
+        },
         "client_lag_ms": _stats(lags),
         "engine_queue_wait_ms": _stats(engine_qw),
         "by_class": blocks,
@@ -343,6 +374,14 @@ def known_gaps(man: Manifest, summary: dict[str, Any]) -> list[str]:
         "单 seed、单次运行：本 run 不用于统计推断",
         "KV 池未用 --kv-cache-memory 钉死（ADR 0001 D-13 要求 S3 前处理），批上限仍是观测量",
     ]
+    w = summary.get("window") or {}
+    if w.get("discard_start_s"):
+        gaps.append(
+            f"稳态窗口丢弃前 {w['discard_start_s']:g}s（{w['dropped_n']} 条，"
+            f"ttft p95 {w['dropped']['ttft_ms']['p95']} ms）；"
+            "丢弃段仍保留在 requests 表，统计见 summary.window.dropped")
+    elif w.get("dropped_n"):
+        gaps.append(f"窗口外 {w['dropped_n']} 条（discard_start_s=0，未启用丢弃）")
     nonzero = {k: v for k, v in summary["counts"].items() if k != "success" and v}
     if nonzero:
         gaps.append(f"本次非 success 计数：{nonzero}（分母仍为提交数，未剔除）")
@@ -387,6 +426,9 @@ def run_once(man: Manifest, *, db_path: Path, skip_guard: bool = False,
         print(f"run_id={man.run_id} 已在库里；一个 run 只跑一次（B.5）", file=sys.stderr)
         store.close()
         return 6
+    if man.discard_start_s <= 0:
+        print("[warn] manifest 未启用稳态窗口（discard_start_s=0）："
+              "冷启动堆积会计入统计，报告里要说明", file=sys.stderr)
 
     # 计划先建（不占显存），顺便拿到序列指纹
     tok = lg.load_tokenizer(cfg.model)
@@ -403,6 +445,7 @@ def run_once(man: Manifest, *, db_path: Path, skip_guard: bool = False,
         seed=man.seed, prompt_mix=man.prompt_mix, duration_s=man.duration_s,
         manifest_path=str(man.path), model=cfg.model,
         model_revision=cfg.model_revision, dtype=cfg.dtype,
+        discard_start_s=man.discard_start_s,
         warmup_count=WARMUP_N, notes=man.notes.strip() or None,
     )
     store.start_run(spec)
@@ -424,10 +467,13 @@ def run_once(man: Manifest, *, db_path: Path, skip_guard: bool = False,
         print(f"[warmup] {len(warm)} 条（不入统计）", flush=True)
 
         loop = lg.OpenLoop(base_url, plan, pool, run_id=man.run_id,
-                           max_in_flight=man.max_in_flight)
+                           max_in_flight=man.max_in_flight, t0_ns=lg.now_ns())
+        # 窗口起点要落库：summary 与事后复算都靠它，不能只活在内存里
+        store.set_load_t0(man.run_id, loop.t0_ns)
         t0 = time.time()
         results = asyncio.run(loop.run())
-        print(f"[load] {len(results)} 条，{time.time() - t0:.1f}s，{loop.counts()}", flush=True)
+        print(f"[load] {len(results)} 条，{time.time() - t0:.1f}s，{loop.counts()}"
+              f"，稳态窗口丢弃前 {man.discard_start_s:g}s", flush=True)
 
         rows = []
         for i, ev in enumerate(warm):

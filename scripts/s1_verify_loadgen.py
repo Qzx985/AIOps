@@ -208,7 +208,7 @@ def main() -> int:
     store = obsdb.ObsDB(tmp / "obs.db")
     (tmp / "m.yaml").write_text("run_id: t-s1-spin\n# 自检用假 manifest\n", encoding="utf-8")
     spec = build_run_spec(
-        run_id="t-s1-spin", policy="serial", arrival_rate_rps=3.5, seed=101,
+        run_id="t-s1-spin", policy="passthrough", arrival_rate_rps=3.5, seed=101,
         prompt_mix="short", duration_s=30.0,
         manifest_path=str(tmp / "m.yaml"), model="Qwen3-8B",
         model_revision="b968826", dtype="bfloat16",

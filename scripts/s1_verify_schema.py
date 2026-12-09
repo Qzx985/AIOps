@@ -23,6 +23,8 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
 SCHEMA = ROOT / "src/p1/observe/schema.sql"
 
 EXPECTED_TABLES = {
@@ -87,7 +89,7 @@ def main() -> int:
           f"多={sorted(tables - EXPECTED_TABLES)} 少={sorted(EXPECTED_TABLES - tables)}")
 
     ver = conn.execute("PRAGMA user_version").fetchone()[0]
-    check("schema 版本 = 1", ver == 1, f"user_version={ver}")
+    check("schema 版本 = 2", ver == 2, f"user_version={ver}")
 
     triggers = {r[0] for r in conn.execute(
         "SELECT name FROM sqlite_master WHERE type='trigger'")}
@@ -100,6 +102,28 @@ def main() -> int:
     }
     check("七张表全部 STRICT", strict_tables == EXPECTED_TABLES,
           f"非 STRICT={sorted(EXPECTED_TABLES - strict_tables)}")
+
+    # ---------------------------------------------------------------- 版本迁移
+    # 把当前库手工退化成 v1（去掉 v2 加的两列），再用 ObsDB 打开：应当自动迁移，
+    # 且既有数据不丢。这是 v2 上线后唯一会真实发生的路径（n-s101 就是这么迁的）。
+    legacy = tmpdir / "legacy.db"
+    c2 = connect(legacy)
+    c2.executescript(sql)
+    c2.execute("ALTER TABLE runs DROP COLUMN discard_start_s")
+    c2.execute("ALTER TABLE runs DROP COLUMN load_t0_ns")
+    c2.execute("PRAGMA user_version = 1")
+    c2.close()
+
+    from p1.observe import db as obsdb  # noqa: PLC0415
+
+    migrated = obsdb.ObsDB(legacy)
+    cols = {row[1] for row in migrated.conn.execute("PRAGMA table_info(runs)")}
+    check("v1 库自动迁到 v2（补两列，不重建表）",
+          obsdb.schema_version(migrated.conn) == 2
+          and {"discard_start_s", "load_t0_ns"} <= cols,
+          f"v{obsdb.schema_version(migrated.conn)} cols_ok="
+          f"{'discard_start_s' in cols and 'load_t0_ns' in cols}")
+    migrated.close()
 
     # ---------------------------------------------------------------- 2 造基线
     conn.execute(
@@ -173,7 +197,7 @@ def main() -> int:
         "CHECK constraint",
     )
     expect_error(
-        "CHECK：policy 只认 serial/fcfs/budget",
+        "CHECK：policy 只认 passthrough/fcfs/budget",
         lambda: conn.execute(
             "INSERT INTO runs (run_id, started_ns, started_wallclock_s, manifest_path,"
             " manifest_sha256, config_sha256, git_commit, git_dirty, policy, arrival_rate_rps,"

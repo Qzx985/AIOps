@@ -60,6 +60,35 @@ def pct(values: Sequence[float], q: float) -> float | None:
     return s[k]
 
 
+def steady_window_start_ns(load_t0_ns: int | None, discard_start_s: float,
+                           fallback_first_planned_ns: int | None = None) -> int | None:
+    """稳态窗口起点 = 负载起跑时刻 + 预注册的丢弃时长。
+
+    开环泊松从空系统起跑时，前 `max_num_seqs / λ` 秒并发会一路爬到上限，
+    这段"冷启动堆积"不是稳态（n-s101 实测：t≈3.2 s 的 5 条 ttft 487–700 ms）。
+    丢多少秒写在 manifest 里、随 manifest 哈希进库，不是跑完再截。
+
+    老 run（v1 迁移而来）没有 load_t0_ns，退回用计划里的第一条到达时刻，
+    这样即便 t0 缺失也不会把整段当成窗口外。
+    """
+    base = load_t0_ns if load_t0_ns is not None else fallback_first_planned_ns
+    if base is None:
+        return None
+    return base + int(round(discard_start_s * NS_PER_S))
+
+
+def in_steady_window(planned_ns: int | None, start_ns: int | None) -> bool:
+    """这条请求是否落在稳态窗口内。
+
+    用 planned_ns（计划到达）而不是 arrived_ns：窗口是"负载计划"的属性，
+    用实际到达会把 client_lag 的抖动也算进边界判定。
+    计划时刻缺失（不该发生，只有 warmup 会缺）按窗口内处理，宁可多算不丢。
+    """
+    if start_ns is None or planned_ns is None:
+        return True
+    return planned_ns >= start_ns
+
+
 def derive(rec: dict[str, Any]) -> dict[str, Any]:
     """从一条请求的五段打点算派生量（ms）。缺字段就返回 None，不补 0。"""
     a = rec.get("arrived_ns")

@@ -32,8 +32,17 @@ from typing import Any, Iterable, Iterator, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 DEFAULT_DB_PATH = REPO_ROOT / "artifacts/obs/p1.db"
+
+# v1 -> v2 的加法迁移：稳态窗口规则要记在 runs 上，否则窗口无法从库复算。
+# 只加列，不改既有行；老的 run 迁移后 discard_start_s=0（它们当时没启用窗口）。
+MIGRATIONS: dict[int, tuple[str, ...]] = {
+    1: (
+        "ALTER TABLE runs ADD COLUMN discard_start_s REAL NOT NULL DEFAULT 0",
+        "ALTER TABLE runs ADD COLUMN load_t0_ns INTEGER",
+    ),
+}
 
 
 class SchemaVersionError(RuntimeError):
@@ -67,7 +76,15 @@ def schema_version(conn: sqlite3.Connection) -> int:
 
 
 def apply_schema(conn: sqlite3.Connection) -> None:
-    """建表（幂等）。只应在空库上调用；已有库的版本校验交给 check_version。"""
+    """建表（幂等）。只允许在空库或已是当前版本的库上调用。
+
+    这个文件末尾会写 `PRAGMA user_version`，所以对旧库直接跑它等于"谎报版本"——
+    旧库必须先走 migrate。
+    """
+    ver = schema_version(conn)
+    if ver not in (0, SCHEMA_VERSION):
+        raise SchemaVersionError(
+            f"库版本 {ver} 需要先迁移到 {SCHEMA_VERSION}，不能直接重建 schema")
     conn.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
 
 
@@ -80,6 +97,28 @@ def check_version(conn: sqlite3.Connection, *, path: str | Path = "") -> None:
         )
 
 
+def migrate(conn: sqlite3.Connection) -> tuple[int, int]:
+    """把库从旧版本升到 SCHEMA_VERSION（只走已知的加法迁移）。
+
+    反过来（库比代码新）一律拒绝：那是代码落后于数据，猜字段名比报错危险。
+    返回 (旧版本, 新版本)。
+    """
+    start = schema_version(conn)
+    ver = start
+    while ver < SCHEMA_VERSION:
+        steps = MIGRATIONS.get(ver)
+        if steps is None:
+            raise SchemaVersionError(
+                f"没有 v{ver} → v{ver + 1} 的迁移路径，拒绝打开（不猜结构）")
+        for sql in steps:
+            conn.execute(sql)
+        ver += 1
+        conn.execute(f"PRAGMA user_version = {ver}")
+    if start != ver:
+        apply_schema(conn)  # 补齐旧库里缺的索引/触发器（IF NOT EXISTS，幂等）
+    return start, ver
+
+
 # ============================================================================
 # 行结构
 # ============================================================================
@@ -90,7 +129,7 @@ class RunSpec:
     """一次 run 的身份与实验变量。改任何一项都是新 run_id（AGENT.md B.5）。"""
 
     run_id: str
-    policy: str                      # serial / fcfs / budget
+    policy: str                      # passthrough / fcfs / budget
     arrival_rate_rps: float
     seed: int
     prompt_mix: str                  # short / mixed / long
@@ -104,6 +143,9 @@ class RunSpec:
     model_revision: str
     engine_version: str
     dtype: str
+    # 稳态窗口（v2）：丢多少秒是预注册参数；t0 在负载开始时才知道，故可后补
+    discard_start_s: float = 0.0
+    load_t0_ns: int | None = None
     warmup_count: int = 0
     notes: str | None = None
     started_ns: int | None = None
@@ -125,6 +167,8 @@ class RunSpec:
             self.seed,
             self.prompt_mix,
             self.duration_s,
+            self.discard_start_s,
+            self.load_t0_ns,
             self.model,
             self.model_revision,
             self.engine_version,
@@ -197,9 +241,13 @@ class ObsDB:
         self.path = Path(path).expanduser() if path else DEFAULT_DB_PATH
         self._own_conn = conn is None
         self.conn = conn or connect(self.path)
-        if schema_version(self.conn) == 0:
+        ver = schema_version(self.conn)
+        if ver == 0:
             # 空库（或新建文件）：建表并确认落地版本
             apply_schema(self.conn)
+        elif ver < SCHEMA_VERSION:
+            # 旧库：只走已知的加法迁移，迁移完再验版本
+            migrate(self.conn)
         check_version(self.conn, path=self.path)
 
     # ---------------------------------------------------------------- 生命周期
@@ -237,9 +285,10 @@ class ObsDB:
                     """INSERT INTO runs (run_id, started_ns, finished_ns, started_wallclock_s,
                                          manifest_path, manifest_sha256, config_sha256,
                                          git_commit, git_dirty, policy, arrival_rate_rps,
-                                         seed, prompt_mix, duration_s, model, model_revision,
+                                         seed, prompt_mix, duration_s, discard_start_s,
+                                         load_t0_ns, model, model_revision,
                                          engine_version, dtype, warmup_count, status, notes)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     spec.params(),
                 )
         except sqlite3.IntegrityError as e:
@@ -264,6 +313,18 @@ class ObsDB:
     def run_status(self, run_id: str) -> str | None:
         row = self.conn.execute("SELECT status FROM runs WHERE run_id = ?", (run_id,)).fetchone()
         return None if row is None else str(row["status"])
+
+    def set_load_t0(self, run_id: str, t0_ns: int) -> None:
+        """记下负载器实际起跑时刻（稳态窗口的起点）。
+
+        start_run 发生在服务启动之前，那时还不知道 t0，所以单独补一条 UPDATE。
+        runs 不是账本，允许更新；但只允许改这一列（其余是预注册的物证）。
+        """
+        with self.tx() as c:
+            cur = c.execute(
+                "UPDATE runs SET load_t0_ns = ? WHERE run_id = ?", (t0_ns, run_id))
+            if cur.rowcount != 1:
+                raise KeyError(f"没有 run_id={run_id}")
 
     # ---------------------------------------------------------------- requests / batches
     def insert_batches(self, rows: Iterable[Sequence[Any]]) -> int:

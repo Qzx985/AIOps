@@ -308,6 +308,7 @@ class OpenLoop:
         timeout_s: float = 120.0,
         spin_us: int = 1000,
         drain_s: float = 30.0,
+        t0_ns: int | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.plan = plan
@@ -317,9 +318,10 @@ class OpenLoop:
         self.timeout_s = timeout_s
         self.spin_us = spin_us
         self.drain_s = drain_s
+        # t0 允许由调用方先定好再传进来：稳态窗口的起点要落库，而落库发生在跑之前
+        self.t0_ns = t0_ns or 0
         self.results: list[ReqResult] = []
         self._inflight = 0
-        self.t0_ns = 0
 
     # ---------------------------------------------------------------- 等待
     async def _wait_until(self, target_ns: int) -> None:
@@ -344,7 +346,8 @@ class OpenLoop:
     async def run(self) -> list[ReqResult]:
         limits = httpx.Limits(max_connections=None, max_keepalive_connections=0)
         async with httpx.AsyncClient(limits=limits, timeout=self.timeout_s) as client:
-            self.t0_ns = now_ns()
+            if not self.t0_ns:
+                self.t0_ns = now_ns()
             tasks: list[asyncio.Task] = []
             for item in self.plan.items:
                 await self._wait_until(self.t0_ns + item.offset_ns)
