@@ -161,22 +161,52 @@ class BarrierBatcher:
         所以 max_wait 是"批未满时最多额外等多久"，不是"每条请求固定等多久"。
         它直接换成了延迟：`queue_wait` 会因此上一个台阶，必须如实报。
 
-        `batch_target` 的语义（S3 起，ADR 0004 D-18）：
+        `batch_target` 的语义（S3 起，ADR 0004 D-18，v2）：
           - 1（默认）= S2 行为：有空槽就发车，批大小 = 那一刻的空槽数；
-          - >1 = **等够 N 个空槽**才发车。空槽是上一批完成时一个个腾出来的，
-            不等就只能发 1–3 条（S2 §4.5 的不动点），`max_wait` 救不了它——
-            饱和时限制来自空槽而不是队列长度。
-          代价是并发在 `[max_num_seqs−N, max_num_seqs]` 之间摆动、均值低于上限，
-          容量会掉（pilot 必须实测）。这是"用并发换批大小"，不是免费的。
+          - >1 = 先攒到最多 N 条候选、按策略装箱，然后**只等本批实际装下的条数个空槽**。
+          空槽是上一批完成时一个个腾出来的，不等就只能发 1–3 条（S2 §4.5 的不动点），
+          `max_wait` 救不了它——饱和时限制来自空槽而不是队列长度。
+          代价是并发在 `[max_num_seqs−批大小, max_num_seqs]` 之间摆动、均值低于上限，
+          容量会掉（pilot 实测 fcfs 从 5.9 掉到 2.9）。这是"用并发换批大小"，不是免费的。
+
+        v1 的教训（pilot 1，2026-12-09）：第一版"先等 N 个空槽再装箱"，让 budget 装 2.43 条
+        也要等 8 个槽，每轮白等 5.6 个，两版容量都塌到 2.92 rps。等槽数必须等于**本批实际
+        用到的槽数**，否则等槽本身就成了容量瓶颈，跟策略无关了。
         """
-        # batch_target>1 时要求至少 N 个空槽；=1 时退化为"有 1 个空槽就发"（S2 原行为）
-        need = self.batch_target if self.batch_target > 1 else 1
+        if self.batch_target <= 1:
+            return await self._collect_free_slot()
+
+        # S3 攒批：先收候选 → 装箱 → 等"本批条数"个空槽 → 提交
+        target = self.batch_target
+        cands = await self._gather_candidates(target)
+        chosen, left, info = self._pack(cands, target)
+        # 退回队列的保持原顺序，下次仍按 FIFO 先试
+        self._pending.extend(left)
+        self._last_pack = info
+        if not chosen:
+            return []
+
+        need = len(chosen)          # ← 等实际用到的槽数，不是 target
         while self.free_slots() < need:
             self._slot_free.clear()
             await self._slot_free.wait()
-        limit = (min(self.free_slots(), self.batch_target)
-                 if self.batch_target > 1 else self.free_slots())
+        return chosen
 
+    async def _collect_free_slot(self) -> list[Any]:
+        """S2 原路径：有空槽就发，批大小 = 那一刻的空槽数。batch_target=1 时走这里。"""
+        while self.free_slots() <= 0:
+            self._slot_free.clear()
+            await self._slot_free.wait()
+        limit = self.free_slots()
+
+        cands = await self._gather_candidates(limit)
+        chosen, left, info = self._pack(cands, limit)
+        self._pending.extend(left)
+        self._last_pack = info
+        return chosen
+
+    async def _gather_candidates(self, limit: int) -> list[tuple[Any, int]]:
+        """凑候选池：`_pending` 先出，再按 `max_wait` 从准入队列补到 limit 为止。"""
         cands: list[tuple[Any, int]] = []
         while self._pending and len(cands) < limit:
             cands.append(self._pending.popleft())
@@ -206,12 +236,7 @@ class BarrierBatcher:
                     cands.append((await asyncio.wait_for(self.admit_q.get(), timeout=remain), 0))
                 except asyncio.TimeoutError:
                     break
-
-        chosen, left, info = self._pack(cands, limit)
-        # 退回队列的保持原顺序，下次仍按 FIFO 先试
-        self._pending.extend(left)
-        self._last_pack = info
-        return chosen
+        return cands
 
     def _pack(self, cands: list[tuple[Any, int]], limit: int
               ) -> tuple[list[Any], list[tuple[Any, int]], dict[str, Any]]:

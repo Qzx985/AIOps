@@ -1,0 +1,34 @@
+# conf/runs/s3-pilot-v2-mixed-fcfs-cap-s101.yaml — S3 pilot v2：fcfs 容量探针（等槽逻辑修好后）
+#
+# 与 v1（s3-pilot-mixed-fcfs-cap-s101）**参数一字不差**，只改了组批器的等槽逻辑：
+# 等槽数从 batch_target 改成"本批实际装下的条数"。fcfs 装 8 等 8，所以 v2 的 fcfs 预期与 v1 一致
+# （容量 ~2.9）——这一条是**对照**：如果 fcfs 也变了，说明修复动到了不该动的地方。
+#
+# v1 的结果（fcfs）：批 6.52、prefill 1.08 s、有效并发 8.21、容量 2.92 rps。
+# v1 的问题是 budget 装 2.43 条也等 8 个槽，白等 5.6 个。
+
+run_id: s3-pilot-v2-mixed-fcfs-cap-s101
+policy: fcfs
+seed: 101
+
+workload:
+  prompt_mix: mixed
+  arrival_rate_rps: 10
+  duration_s: 30
+  max_tokens: 64
+  max_in_flight: 512
+  long_ratio: 0.5
+  discard_start_s: 2
+
+policy_config:
+  max_wait_ms: 50
+  batch_target: 8
+
+service_config: conf/service/pinned-kv.yaml
+
+model_revision: b968826d9c46dd6066d109eabc6255188de91218
+engine: vllm 0.34.0
+
+notes: |
+  pilot v2 对照臂：fcfs 应与 v1 同量级（容量 ~2.9、批 ~6.5）。
+  若明显不同，说明修复改变了 S2 的语义，停下查。

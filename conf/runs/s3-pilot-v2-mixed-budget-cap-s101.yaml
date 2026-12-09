@@ -1,0 +1,37 @@
+# conf/runs/s3-pilot-v2-mixed-budget-cap-s101.yaml — S3 pilot v2：budget 容量探针（等槽逻辑修好后）
+#
+# 与 v1（s3-pilot-mixed-budget-cap-s101）只差组批器的等槽逻辑：
+# 装 2.43 条就只等 3 个槽，不再为 8 个槽白等 5.6 个。
+#
+# 预期（跑之前写下，跑完对照）：
+#   - 有效并发从 8.4 回到 13–15；
+#   - 容量从 2.92 升到 4–5 rps（若仍 2.9，说明瓶颈不在等槽，停下来重新归因）；
+#   - 批大小仍在 2–3（预算 2,048 咬住），prefill 仍 ~0.42 s。
+
+run_id: s3-pilot-v2-mixed-budget-cap-s101
+policy: budget
+seed: 101
+
+workload:
+  prompt_mix: mixed
+  arrival_rate_rps: 10
+  duration_s: 30
+  max_tokens: 64
+  max_in_flight: 512
+  long_ratio: 0.5
+  discard_start_s: 2
+
+policy_config:
+  max_wait_ms: 50
+  batch_target: 8
+  token_budget: 2048
+  starvation_n: 3
+
+service_config: conf/service/pinned-kv-budget.yaml
+
+model_revision: b968826d9c46dd6066d109eabc6255188de91218
+engine: vllm 0.34.0
+
+notes: |
+  pilot v2 处理臂：验证"等实际用到的槽数"能把 budget 的并发还回来。
+  这是 G3 能否成立的前提——两版容量若仍相同，G3 拿不到。

@@ -412,6 +412,35 @@ async def t_batch_target() -> None:
     check("生效的 batch_target 记进批次账本", seen[0].timing.get("batch_target_cfg") == 8,
           str(seen[0].timing.get("batch_target_cfg")))
 
+    # 6) 等槽数 = 本批实际装下的条数，不是 target（v1 的缺陷，pilot 1 抓出来的）
+    #    同样的 5 个空槽：fcfs 装 8 条 -> 等 8 个槽 -> 阻塞；budget 只装 3 条 -> 立刻发。
+    def mk_tok(policy: str, n: int = 8, tokens: int = 650) -> BarrierBatcher:
+        q: asyncio.Queue = asyncio.Queue()
+        for i in range(n):
+            q.put_nowait(FakeRec(request_id=f"{policy}{i}", prompt_tokens=tokens,
+                                 enqueued_ns=now_ns()))
+        return BarrierBatcher(engine=FakeEngine(), admit_q=q, max_num_seqs=15,
+                              spawn=lambda r, c: asyncio.sleep(0), policy=policy,
+                              batch_target=8, token_budget=2048, starvation_n=3,
+                              log=lambda *_: None)
+
+    bf = mk_tok("fcfs")
+    bf._inflight_n = 10          # free = 5
+    task = asyncio.create_task(bf._collect())
+    await asyncio.sleep(0.05)
+    check("fcfs 装 8 条但只有 5 个空槽 -> 继续等槽（不拆批）", not task.done())
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+
+    bb = mk_tok("budget")
+    bb._inflight_n = 10          # free = 5，但预算只装 3 条
+    got = await asyncio.wait_for(bb._collect(), timeout=0.5)
+    check("budget 只装 3 条 -> 等 3 个槽就发，不为 8 个槽白等",
+          len(got) == 3, f"{len(got)} 条")
+
 
 async def t_budget_decoupled() -> None:
     """S3：预算从引擎闸门解耦到组批器（ADR 0004 D-19）。
