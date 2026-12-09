@@ -25,6 +25,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
 
@@ -154,6 +156,11 @@ def main() -> int:
 
     conn = sqlite3.connect(args.db)
     conn.row_factory = sqlite3.Row
+    # 预注册的排除条件（conf/g3.yaml::excluded_conditions）：跑之前就声明"不进 G3"的点。
+    # 不靠"这次 rho 恰好 < 0.3"来放行——stationarity_check 是单次抽样，会随机通过。
+    g3cfg = yaml.safe_load((REPO / "conf/g3.yaml").read_text(encoding="utf-8")) or {}
+    excluded = {float(c["rate"]): c.get("reason", "") for c in (g3cfg.get("excluded_conditions") or [])}
+
     runs = [r["run_id"] for r in conn.execute("SELECT run_id FROM runs ORDER BY rowid")
             if r["run_id"].startswith(args.prefix)]
 
@@ -186,22 +193,29 @@ def main() -> int:
             diff = (a["p95"] - b["p95"]) / b["p95"] * 100
             dis = disjoint(a, b)
             both_stable = all(x["rho"] is not None and abs(x["rho"]) < 0.3 for x in (a, b))
-            ok = abs(diff) >= 20 and dis is True and both_stable
+            # 预注册排除的点只报数、不判 PASS（理由见 conf/g3.yaml::excluded_conditions）
+            is_excluded = any(abs(rate - r) < 1e-6 for r in excluded)
+            ok = (abs(diff) >= 20 and dis is True and both_stable and not is_excluded)
+            mark = "参考" if is_excluded else ("PASS" if ok else "-")
             print(f"{rate:>7.2f} {mix:>6} {cls:>5} "
                   f"{a['p95']:>9.0f} [{a['lo']:>6.0f},{a['hi']:>6.0f}] "
                   f"{b['p95']:>9.0f} [{b['lo']:>6.0f},{b['hi']:>6.0f}] "
                   f"{diff:>6.1f}% {str(dis):>9} "
-                  f"{('是' if both_stable else '否'):>6} {'PASS' if ok else '-':>4}")
+                  f"{('是' if both_stable else '否'):>6} {mark:>4}")
             report.append({
                 "rate": rate, "prompt_mix": mix, "class": cls,
                 "runs": pair, "fcfs": a, "budget": b,
                 "diff_pct": round(diff, 1), "ci_disjoint": dis,
-                "both_stationary": both_stable, "g3_pass": ok,
+                "both_stationary": both_stable, "excluded": is_excluded,
+                "g3_pass": ok,
             })
 
     passed = [r for r in report if r["g3_pass"]]
     print(f"\nG3: {'PASS' if passed else 'FAIL'}  "
-          f"（{len(passed)}/{len(report)} 个 (到达率×类) 条件满足）")
+          f"（{len(passed)}/{len([r for r in report if not r['excluded']])} 个 (到达率×类) 条件满足）")
+    if excluded:
+        print("  参考条件（预注册排除，不参与判定）：" +
+              "；".join(f"{r:g} rps — {why}" for r, why in sorted(excluded.items())))
     if passed:
         best = max(passed, key=lambda r: abs(r["diff_pct"]))
         print(f"  最强条件：{best['rate']} rps / {best['prompt_mix']} / {best['class']}，"

@@ -236,6 +236,10 @@ def main() -> int:
                key=lambda c: abs(c["diff_pct"]), default=None)
     note = (f"G3 {verdict}：{best['rate']:g} rps / {best['prompt_mix']} / {best['class']}，"
             f"差 {best['diff_pct']:+.1f}%，CI 不重叠" if best else f"G3 {verdict}")
+    excl = sorted({c["rate"] for c in g3["conditions"] if c.get("excluded")})
+    if excl:
+        note += ("；" + "、".join(f"{r:g} rps" for r in excl) +
+                 " 为补测档（临界点，conf/g3.yaml 预注册排除，只作定性）")
 
     doc = f"""<!DOCTYPE html><html lang="zh"><meta charset="utf-8">
 <title>S3 主实验曲线</title>
