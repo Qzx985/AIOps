@@ -34,6 +34,17 @@ def _ms(delta_ns: int | None) -> float | None:
     return None if delta_ns is None else round(delta_ns / NS_PER_MS, 3)
 
 
+def client_lag_ms(planned_ns: int | None, sent_ns: int | None) -> float | None:
+    """client_lag = 实际发出 - 计划发出（ms）。G1 判它 P99 < 5 ms。
+
+    两列任一缺失就返回 None：warmup 探针与手工请求没有计划时刻，
+    给它们补 0 会造出一个假的 0 ms lag，比缺失更有害（B.7）。
+    """
+    if planned_ns is None or sent_ns is None:
+        return None
+    return _ms(sent_ns - planned_ns)
+
+
 def derive(rec: dict[str, Any]) -> dict[str, Any]:
     """从一条请求的五段打点算派生量（ms）。缺字段就返回 None，不补 0。"""
     a = rec.get("arrived_ns")
@@ -58,6 +69,8 @@ def derive(rec: dict[str, Any]) -> dict[str, Any]:
         "e2e_ms": _ms(None if (z is None or a is None) else z - a),
         # 吞吐
         "decode_rate_tok_s": decode_rate,
+        # 客户端侧（仅负载器来源的行有值）
+        "client_lag_ms": client_lag_ms(rec.get("planned_ns"), rec.get("sent_ns")),
     }
 
 

@@ -260,12 +260,20 @@ def build_app(config_path: str | None = None) -> FastAPI:
                     final = {
                         "type": "done",
                         "request_id": rec.request_id,
+                        # 五段原始点（B.7：五段必须真实落库）。S1 第 2 步起回带，
+                        # 从派生 ms 反推原始 ns 是不可能的，所以只能在这里给。
+                        "arrived_ns": rec.arrived_ns,
+                        "enqueued_ns": rec.enqueued_ns,
+                        "processing_start_ns": rec.processing_start_ns,
+                        "first_token_ns": rec.first_token_ns,
+                        "finish_ns": rec.finish_ns,
                         "prompt_tokens": rec.prompt_tokens,
                         "tokenize_ms": rec.tokenize_ms,
                         "output_tokens": rec.output_tokens,
                         "finish_reason": rec.finish_reason,
                         "timings_ms": row["timings_ms"],
                         "engine_segments_ms": row["engine_segments_ms"],
+                        "engine_metrics_s": rec.engine_metrics,
                         "align_ms": row["align_ms"],
                         "points_align_ms": row["points_align_ms"],
                         "error": rec.error,

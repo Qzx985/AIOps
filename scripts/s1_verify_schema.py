@@ -142,20 +142,23 @@ def main() -> int:
     )
 
     # ---------------------------------------------------------------- 4 外键
+    # 带 finish_ns 是为了先过 "success 必须有 arrived+finish" 的 CHECK，
+    # 否则拦下来的是 CHECK 而不是外键，测不到想测的东西。
     expect_error(
         "外键：未知 run 的请求进不来",
         lambda: conn.execute(
-            "INSERT INTO requests (run_id, request_id, planned_ns, arrived_ns, prompt_class,"
-            " max_tokens, status) VALUES ('no-such-run','q-2',1,2,'short',64,'success')"
+            "INSERT INTO requests (run_id, request_id, planned_ns, arrived_ns, finish_ns,"
+            " prompt_class, max_tokens, status)"
+            " VALUES ('no-such-run','q-2',1,2,3,'short',64,'success')"
         ),
         "FOREIGN KEY",
     )
     expect_error(
         "外键：未知 batch 的请求进不来",
         lambda: conn.execute(
-            "INSERT INTO requests (run_id, request_id, planned_ns, arrived_ns, prompt_class,"
-            " max_tokens, status, batch_id)"
-            " VALUES ('t-run','q-3',1,2,'short',64,'success','b-9999')"
+            "INSERT INTO requests (run_id, request_id, planned_ns, arrived_ns, finish_ns,"
+            " prompt_class, max_tokens, status, batch_id)"
+            " VALUES ('t-run','q-3',1,2,3,'short',64,'success','b-9999')"
         ),
         "FOREIGN KEY",
     )

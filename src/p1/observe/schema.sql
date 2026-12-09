@@ -28,6 +28,17 @@
 -- 别的连接）。schema 版本记在 PRAGMA user_version，不额外占一张表。
 --
 -- 表顺序按外键依赖排：runs → batches → requests（requests.batch_id 指 batches）。
+--
+-- 修订记录：
+--   v1 初版（S1 第 1 步）
+--   v1 修订（S1 第 2 步）：requests.planned_ns 从 NOT NULL 放开为可空。
+--     理由：warmup 探针与手工 /generate 没有"计划时刻"，NOT NULL 会逼着写 0，
+--     凭空造出一个巨大的 client_lag（B.7 不许补 0）。此时尚无任何库实例被创建过，
+--     因此不升 user_version——没有库会读到旧结构。
+--   v1 修订（S1 第 2 步，同上）：requests.arrived_ns 放开为可空，并加
+--     "success 必须有 arrived+finish" 的 CHECK；status 增加 client_overflow。
+--     理由：被拒/超时/仍在排队/负载器自己丢掉的请求也要进库（B.9 分母=提交数），
+--     但它们确实没有服务端时间点；负载器丢弃与服务端拒收必须在状态上分开。
 -- ============================================================================
 
 PRAGMA user_version = 1;
@@ -102,10 +113,19 @@ CREATE TABLE IF NOT EXISTS requests (
     request_id          TEXT    NOT NULL,
     -- 客户端侧（负载器）：planned 是计划时刻，sent 是实际发出时刻
     -- client_lag = sent_ns - planned_ns（G1 的 < 5 ms 就判这个）
-    planned_ns          INTEGER NOT NULL,
+    --
+    -- planned_ns 允许 NULL：不经负载器的请求（warmup 探针、手工 /generate）
+    -- 根本不存在"计划时刻"。给它们补 0 会凭空造出一个巨大的 client_lag，
+    -- 所以宁可 NULL（B.7 不补 0），统计时 WHERE planned_ns IS NOT NULL。
+    planned_ns          INTEGER,
     sent_ns             INTEGER,
     -- 服务端五段（S0 已对齐，CPU 侧逐点差 < 1 ms）
-    arrived_ns          INTEGER NOT NULL,
+    --
+    -- 允许 NULL 的唯一理由是"这条请求根本没到服务端"：
+    -- 被拒（rejected）、客户端超时（timeout）、仍在排队（still_queued）、
+    -- 以及负载器自己丢掉的（client_overflow）。这些行必须进库（B.9 分母=提交数，
+    -- 失败不许从分母里剔除），但它们确实没有服务端时间点，补 0 等于造假。
+    arrived_ns          INTEGER,
     enqueued_ns         INTEGER,
     processing_start_ns INTEGER,
     first_token_ns      INTEGER,
@@ -119,15 +139,25 @@ CREATE TABLE IF NOT EXISTS requests (
     finish_reason       TEXT,
     -- 归属批次（S2 落库；组批权在服务层，AGENT.md B.16）
     batch_id            TEXT,
-    -- 结束状态。成功率分母 = 提交数，三种失败必须分列（AGENT.md B.9）
+    -- 结束状态。成功率分母 = 提交数，失败必须分列（AGENT.md B.9）
+    --
+    -- client_overflow 单独一类，不许并进 rejected：它是**负载器自己的在飞上限**
+    -- 把请求丢掉了，不是服务端拒收。混在一起会把"测量工具撑不住"记到"服务不行"账上，
+    -- 而这正好是 AGENT.md C 红线里最想避免的那类误判。
+    -- 它也不进分母：请求根本没发出去，谈不上"提交"。
     status              TEXT    NOT NULL
                                 CHECK (status IN ('success', 'error', 'rejected',
-                                                  'timeout', 'still_queued')),
+                                                  'timeout', 'still_queued',
+                                                  'client_overflow')),
     error               TEXT,
     is_warmup           INTEGER NOT NULL DEFAULT 0 CHECK (is_warmup IN (0, 1)),
     -- 第二路（引擎 RequestStateStats）原始字段，秒 / monotonic；只做校验用
     engine_metrics_json TEXT,
     PRIMARY KEY (run_id, request_id),
+    -- 只发了一半的客户端记录没有意义：没有计划时刻就谈不上 lag
+    CHECK (sent_ns IS NULL OR planned_ns IS NOT NULL),
+    -- 成功必须真的走完服务端：到达与结束两个点缺一不可
+    CHECK (status <> 'success' OR (arrived_ns IS NOT NULL AND finish_ns IS NOT NULL)),
     FOREIGN KEY (run_id, batch_id) REFERENCES batches(run_id, batch_id)
         ON DELETE RESTRICT
 ) STRICT;

@@ -3,7 +3,7 @@
 > 这份文件管**计划与进度**；`AGENT.md` 管**规则**。两者冲突时规则优先。
 > 用法：新开一个会话做开发，让它先读这两个文件，再看 §9 进度日志最后一行，就知道该接哪里。
 
-**当前状态**：`S0 完成（10/10）` ｜ 最近更新 2026-12-08 ｜ 阶段 S0 / **门禁 G0 已通过**（tag `g0`）
+**当前状态**：`S1 进行中（2/7）` ｜ 最近更新 2026-12-09 ｜ 阶段 S1 / G0 已通过（tag `g0`）
 
 ---
 
@@ -109,8 +109,8 @@
 - [x] 回填 §3，写 `conf/service/default.yaml` 与 `conf/slo.yaml` 并 commit（slo v1 预注册，含 SLO / 告警阈值 / 对照容差）
 
 ### S1 正常闭环
-- [ ] `src/p1/observe/schema.sql`（7 张表）
-- [ ] SQLite writer + `runs` 落库
+- [x] `src/p1/observe/schema.sql`（7 张表）
+- [x] SQLite writer + `runs` 落库
 - [ ] open-loop 负载器（泊松到达、长短两类、固定 seed、预 tokenize）
 - [ ] `make run` + manifest 校验（`git diff --quiet conf/`）
 - [ ] `make replay` 序列 hash 校验
@@ -240,6 +240,8 @@ D:\AIOps\
 | 12-08 | S0 | 清单 7 完成：装 nsys 2026.1.3（NVIDIA wsl 仓库，Ubuntu 源只有认不了 CUDA 13 的 2023.4）；Profiler API 卡窗口 + `--cuda-graph-trace=node`；GPU span 62.65 / 1580.44 ms，与我方差 **−3.42 / −3.54 ms**，与引擎差 −1.32 / −1.16 ms，两次独立运行一致 → **G0 的 <5 ms 口径达成**（ADR D-12） | **G0 差两项**：三档到达率标定、`conf/slo.yaml` | — | S0 第 9 步：最小 open-loop 发送器 + 三档到达率标定 |
 | 12-08 | S0 | 清单 9 完成：最小 open-loop 负载器（泊松、固定 seed 101、prompt 池预 tokenize、不等前一条返回）；七档 20 s 窗口跑出容量拐点 **3.5~3.75 rps**：3.5 引擎排队 0.01 ms、3.75 首现 77.7 ms、4.0 过载 425.8 ms（TTFT 563 ms）。定档 low=0.5 / mid=3.5 / high=4.0，SLO 建议 250 ms | G0 差 slo.yaml | — | S0 第 10 步：slo.yaml + 收尾 |
 | 12-08 | S0 | 清单 10 完成：`conf/slo.yaml` v1 预注册（SLO 250 ms、告警三条、混叠对照容差 10%），§3 全部填满无 TODO，S0 10/10。**G0 通过**：段耗时 vs GPU 事件最大 3.54 ms < 5 ms、tokenize 单列 0.198–0.618 ms | **G0 通过** | `g0` | S1：schema + 观测落库 + 正式负载器 + make accept |
+| 12-09 | S1 | 清单 1 完成：`src/p1/observe/schema.sql` 7 张表（STRICT、外键、状态枚举、账本触发器），`scripts/s1_verify_schema.py` 20/20 PASS。口径：只存原始量不建派生列（B.8）、actions 一行=一次状态迁移（B.15） | G1 未过（S1 2/7） | — | S1 第 2 步：SQLite writer + runs 落库 |
+| 12-09 | S1 | 清单 2 完成：`observe/db.py`（版本闸/WAL/事务）+ `observe/writer.py`（provenance/行构造/契约校验），`scripts/s1_verify_writer.py` 33/33 PASS。**SSE `done` 事件补五个原始 ns + `engine_metrics_s`**（原先只有派生 ms，B.7 的"五段真实落库"无从谈起）。schema v1 两处修订：planned_ns 与 arrived_ns 放开为可空，status 增 `client_overflow`（负载器丢弃≠服务端拒收，且不进分母） | G1 未过（S1 2/7） | — | S1 第 3 步：正式 open-loop 负载器 |
 
 > 每次收工追加一行。跨会话接手时，只看本表最后一行 + §5 未勾选的项。
 
