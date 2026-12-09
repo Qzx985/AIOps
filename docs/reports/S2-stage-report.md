@@ -64,7 +64,7 @@ trace 判），`scheduled_ts` 组内极差**全部恰为 0.000 ms**（不是"小
 | `conf/service/pinned-kv.yaml` | `policy: fcfs` + `kv_cache_memory_bytes: 3095396352`（328 blocks = 20,992 token） |
 | `conf/service/pinned-kv-budget.yaml` | 同上，只把 `policy` 换成 `budget` |
 | `conf/runs/s2-smoke{1..7}-*.yaml` | 逐步验证的 7 份 manifest（每步一个 run_id，B.5） |
-| `conf/runs/cal-{6,10,12,14}rps-*.yaml` | 到达率重标 + 两版对比，5 份 |
+| `conf/runs/cal-{6,10,12,14}rps-*.yaml` | 到达率重标 + 两版对比 + 长输入，6 份 |
 
 ### 3.3 脚本（均可复跑）
 
