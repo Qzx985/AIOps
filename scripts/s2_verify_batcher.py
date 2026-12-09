@@ -206,6 +206,79 @@ async def t_meta() -> None:
           set(m.timing) >= {"pause_ms", "add_ms", "resume_ms", "paused"}, str(m.timing))
 
 
+async def t_max_wait() -> None:
+    """max_wait 定时器：批没满就等，满了或到点就闭批。"""
+
+    def mk(cap: int, wait_ms: float, n_seed: int) -> tuple[Any, asyncio.Queue]:
+        q: asyncio.Queue = asyncio.Queue()
+        for r in make_recs(n_seed):
+            q.put_nowait(r)
+        b = BarrierBatcher(engine=FakeEngine(), admit_q=q, max_num_seqs=cap,
+                           spawn=lambda r, c: asyncio.sleep(0), max_wait_ms=wait_ms,
+                           log=lambda *_: None)
+        return b, q
+
+    # 1) 等到期内有新请求 -> 收进同一批；但批没满（3 < 15）就仍要等满窗口，
+    #    否则等于 W=0（"队列一空就闭批"正是没有 max_wait 的行为）
+    b, q = mk(cap=15, wait_ms=50, n_seed=1)
+    t0 = time.perf_counter()
+    task = asyncio.create_task(b._collect())
+    await asyncio.sleep(0.01)
+    for r in make_recs(2, prefix="p"):
+        q.put_nowait(r)
+    got = await asyncio.wait_for(task, timeout=1.0)
+    elapsed_ms = (time.perf_counter() - t0) * 1000
+    check("max_wait 期间到达的请求被收进同一批", len(got) == 3, f"{len(got)} 条")
+    check("批未满时等满窗口再闭批（否则等价于 W=0）", 45 <= elapsed_ms <= 200,
+          f"{elapsed_ms:.1f} ms（配置 50 ms）")
+
+    # 2) 一直没人来 -> 到点闭批
+    b, q = mk(cap=15, wait_ms=50, n_seed=1)
+    t0 = time.perf_counter()
+    got = await asyncio.wait_for(b._collect(), timeout=1.0)
+    elapsed_ms = (time.perf_counter() - t0) * 1000
+    check("一直没人来时按 max_wait 超时闭批", 45 <= elapsed_ms <= 200,
+          f"{elapsed_ms:.1f} ms（配置 50 ms）")
+    check("超时闭批时批内只有已到的 1 条", len(got) == 1, f"{len(got)} 条")
+
+    # 3) 批已满（空槽用尽）-> 立刻闭批，不等 max_wait
+    b, q = mk(cap=2, wait_ms=200, n_seed=3)
+    t0 = time.perf_counter()
+    got = await asyncio.wait_for(b._collect(), timeout=1.0)
+    elapsed_ms = (time.perf_counter() - t0) * 1000
+    check("批满立刻闭批（不等满 max_wait）", len(got) == 2 and elapsed_ms < 50,
+          f"{len(got)} 条 / {elapsed_ms:.1f} ms")
+
+    # 4) max_wait=0 -> 有多少拿多少（第 1 步行为，不许被定时器改掉）
+    b, q = mk(cap=15, wait_ms=0, n_seed=2)
+    t0 = time.perf_counter()
+    got = await asyncio.wait_for(b._collect(), timeout=1.0)
+    elapsed_ms = (time.perf_counter() - t0) * 1000
+    check("max_wait=0 时不等待（退化为有多少拿多少）", len(got) == 2 and elapsed_ms < 20,
+          f"{len(got)} 条 / {elapsed_ms:.1f} ms")
+
+    # 5) 生效值进账本（否则事后无法解释这批为什么这么小）
+    b, q = mk(cap=15, wait_ms=37.5, n_seed=1)
+    seen: list[Any] = []
+    b.on_batch = lambda m: _collect_meta(seen, m)
+    await b._submit_barrier(await b._collect())
+    check("生效的 max_wait 记进批次账本", seen[0].timing.get("max_wait_ms_cfg") == 37.5,
+          str(seen[0].timing.get("max_wait_ms_cfg")))
+
+    # 6) 负值直接拒绝
+    try:
+        BarrierBatcher(engine=FakeEngine(), admit_q=asyncio.Queue(), max_num_seqs=15,
+                       spawn=lambda r, c: asyncio.sleep(0), max_wait_ms=-1)
+    except ValueError:
+        check("max_wait 为负直接拒绝", True)
+    else:
+        check("max_wait 为负直接拒绝", False)
+
+
+async def _collect_meta(sink: list[Any], meta: Any) -> None:
+    sink.append(meta)
+
+
 async def t_ids_monotonic() -> None:
     q: asyncio.Queue = asyncio.Queue()
     eng = FakeEngine()
@@ -274,6 +347,7 @@ async def main() -> int:
     await t_slots()
     await t_no_serial()
     await t_meta()
+    await t_max_wait()
     await t_ids_monotonic()
     await t_passthrough()
     await t_pause_degraded()

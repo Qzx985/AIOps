@@ -81,6 +81,12 @@ def _metrics_dict(out: Any) -> dict[str, Any] | None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     cfg = ServiceConfig.load(app.state.config_path)
+    # 覆盖项（S2：--max-wait-ms）必须在这里生效：lifespan 会重新从文件读 cfg，
+    # 在 main() 里改一个局部 cfg 对象是改不到这里的。
+    for k, v in (getattr(app.state, "cfg_overrides", None) or {}).items():
+        if not hasattr(cfg, k):
+            raise AttributeError(f"未知配置覆盖项 {k}")
+        setattr(cfg, k, v)
     app.state.cfg = cfg
 
     session_dir = cfg.trace_path() / f"session-{time.strftime('%Y%m%d-%H%M%S')}"
@@ -104,11 +110,14 @@ async def lifespan(app: FastAPI):
         max_num_seqs=cfg.max_num_seqs,
         spawn=lambda rec, col: _run_one(app, rec, col),
         policy=cfg.policy,
+        max_wait_ms=cfg.max_wait_ms,
         on_batch=lambda meta: _persist_batch(app, meta),
     )
     app.state.batcher = batcher
     dispatcher = asyncio.create_task(batcher.run(), name="batcher")
     app.state.dispatcher = dispatcher
+    print(f"[startup] batcher ready (policy={cfg.policy}, "
+          f"max_wait={cfg.max_wait_ms} ms)", flush=True)
 
     try:
         yield
@@ -212,9 +221,11 @@ async def _persist_batch(app: FastAPI, meta: Any) -> None:
         fp.flush()
 
 
-def build_app(config_path: str | None = None) -> FastAPI:
+def build_app(config_path: str | None = None,
+              overrides: dict[str, Any] | None = None) -> FastAPI:
     app = FastAPI(title="p1 inference service", lifespan=lifespan)
     app.state.config_path = config_path or os.environ.get(CONFIG_ENV)
+    app.state.cfg_overrides = overrides or {}
 
     @app.get("/healthz")
     async def healthz() -> JSONResponse:
@@ -234,6 +245,8 @@ def build_app(config_path: str | None = None) -> FastAPI:
         if eng is None:
             return JSONResponse({"status": "starting"}, status_code=503)
         d = eng.info()
+        d["policy"] = app.state.cfg.policy
+        d["max_wait_ms"] = app.state.cfg.max_wait_ms
         d["kv_cache_tokens_hint"] = 26624
         d["session_dir"] = str(app.state.session_dir)
         return JSONResponse(d)
@@ -321,10 +334,17 @@ def main() -> None:
     ap.add_argument("--config", default=None)
     ap.add_argument("--host", default=None)
     ap.add_argument("--port", type=int, default=None)
+    # S2：max_wait 属于策略参数，由 manifest 的 policy_config 预注册，
+    # 经这里覆盖进 cfg。写在 manifest 里而不是服务配置里，是为了让
+    # "跑之前定死"这件事落在 manifest 哈希上（B.5 / B.10）。
+    ap.add_argument("--max-wait-ms", type=float, default=None)
     args = ap.parse_args()
 
     cfg = ServiceConfig.load(args.config)
-    application = build_app(args.config)
+    overrides: dict[str, Any] = {}
+    if args.max_wait_ms is not None:
+        overrides["max_wait_ms"] = args.max_wait_ms
+    application = build_app(args.config, overrides)
     import uvicorn
 
     uvicorn.run(

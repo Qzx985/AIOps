@@ -49,9 +49,13 @@ WARMUP_MAX_TOKENS = 8
 READY_TIMEOUT_S = 240.0
 
 MANIFEST_KEYS = {
-    "run_id", "policy", "seed", "workload", "service_config",
+    "run_id", "policy", "seed", "workload", "policy_config", "service_config",
     "model_revision", "engine", "notes",
 }
+# 策略参数（S2）：与 policy 一起预注册，跑完不许改。
+# max_wait 决定"等待"与"填充"的权衡，放在服务配置里会让它躲过 manifest 哈希，
+# 所以必须写在这里，由 run.py 通过 --max-wait-ms 显式传给服务进程。
+POLICY_KEYS = {"max_wait_ms"}
 WORKLOAD_KEYS = {
     "prompt_mix", "arrival_rate_rps", "duration_s", "max_tokens",
     "max_in_flight", "long_ratio", "discard_start_s",
@@ -70,6 +74,8 @@ class Manifest:
     max_in_flight: int
     long_ratio: float
     discard_start_s: float
+    max_wait_ms: float
+    max_wait_specified: bool
     service_config: str
     model_revision: str
     engine: str
@@ -89,6 +95,13 @@ class Manifest:
         unknown_wl = set(wl) - WORKLOAD_KEYS
         if unknown_wl:
             raise ValueError(f"manifest.workload 有未知键 {sorted(unknown_wl)}（{p}）")
+        pc = raw.get("policy_config") or {}
+        unknown_pc = set(pc) - POLICY_KEYS
+        if unknown_pc:
+            raise ValueError(f"manifest.policy_config 有未知键 {sorted(unknown_pc)}（{p}）")
+        # 这里只校验键名，不强制存在：既有 run 的 manifest 已入库、哈希不可改写，
+        # 强制要求会让 `make accept` 读不了历史 run。真正"必须预注册"的检查在
+        # check_env 里——那里只对**要开跑的** run 生效。
         missing = {"run_id", "policy", "seed", "workload"} - set(raw)
         if missing:
             raise ValueError(f"manifest 缺必填项 {sorted(missing)}（{p}）")
@@ -107,6 +120,8 @@ class Manifest:
             max_in_flight=int(wl["max_in_flight"]),
             long_ratio=float(wl.get("long_ratio", 0.5)),
             discard_start_s=float(wl.get("discard_start_s", 0.0)),
+            max_wait_ms=float(pc.get("max_wait_ms", 0.0)),
+            max_wait_specified=("max_wait_ms" in pc),
             service_config=str(raw.get("service_config", "conf/service/default.yaml")),
             model_revision=str(raw.get("model_revision", "")),
             engine=str(raw.get("engine", "")),
@@ -145,6 +160,11 @@ def check_env(man: Manifest) -> dict[str, Any]:
             problems.append(f"manifest.engine={man.engine} 与实际 {actual} 不一致")
     if man.policy not in ("passthrough", "fcfs", "budget"):
         problems.append(f"未知 policy {man.policy}")
+    if man.policy in ("fcfs", "budget") and not man.max_wait_specified:
+        # 组批策略必须显式预注册 max_wait：留默认值等于留一个"跑完再调"的入口，
+        # 而它直接决定等待与填充的权衡（B.10 预注册）。
+        problems.append(
+            f"policy={man.policy} 必须在 manifest.policy_config 里写明 max_wait_ms")
     # S2 起组批策略由服务配置决定：两边不一致说明标签与实物不是一回事，
     # 会让"policy=fcfs 的 run"实际跑成 passthrough，是最难发现的一类造假。
     cfg_policy = getattr(cfg, "policy", "passthrough")
@@ -180,13 +200,19 @@ def port_free(port: int) -> bool:
 # ============================================================================
 
 
-def start_service(cfg_path: str, port: int, log_path: Path) -> subprocess.Popen:
+def start_service(cfg_path: str, port: int, log_path: Path,
+                  max_wait_ms: float | None = None) -> subprocess.Popen:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     fp = log_path.open("w", encoding="utf-8")
     env = {**os.environ, "PYTHONPATH": str(REPO / "src"), "PYTHONUNBUFFERED": "1"}
+    cmd = [sys.executable, "-m", "p1.service.app",
+           "--config", cfg_path, "--port", str(port)]
+    if max_wait_ms is not None:
+        # 策略参数从 manifest 走命令行进服务，落不进服务配置文件——
+        # 这样"跑之前定死"这件事由 manifest 哈希负责，不被 conf 的默认值偷偷顶掉
+        cmd += ["--max-wait-ms", repr(float(max_wait_ms))]
     proc = subprocess.Popen(
-        [sys.executable, "-m", "p1.service.app",
-         "--config", cfg_path, "--port", str(port)],
+        cmd,
         cwd=str(REPO), env=env, stdout=fp, stderr=subprocess.STDOUT,
         start_new_session=True,
     )
@@ -547,7 +573,8 @@ def run_once(man: Manifest, *, db_path: Path, skip_guard: bool = False,
         manifest_path=str(man.path), model=cfg.model,
         model_revision=cfg.model_revision, dtype=cfg.dtype,
         discard_start_s=man.discard_start_s,
-        warmup_count=WARMUP_N, notes=man.notes.strip() or None,
+        warmup_count=(WARMUP_N if man.policy == "passthrough" else cfg.max_num_seqs),
+        notes=man.notes.strip() or None,
     )
     store.start_run(spec)
 
@@ -555,7 +582,9 @@ def run_once(man: Manifest, *, db_path: Path, skip_guard: bool = False,
     proc = None
     started = False
     try:
-        proc = start_service(man.service_config, cfg.port, log_path)
+        proc = start_service(man.service_config, cfg.port, log_path,
+                             max_wait_ms=(man.max_wait_ms
+                                          if man.policy != "passthrough" else None))
         print(f"[service] pid={proc.pid} 启动中，日志 {log_path}", flush=True)
         health = wait_ready(base_url, proc, log_path)
         print(f"[service] ready，startup={health.get('startup_seconds')}s", flush=True)
@@ -563,9 +592,12 @@ def run_once(man: Manifest, *, db_path: Path, skip_guard: bool = False,
 
         info = httpx.get(f"{base_url}/info", timeout=10).json()
 
-        warm = asyncio.run(lg.warmup(base_url, pool, n=WARMUP_N,
+        # S2 起 warmup 填满一批：barrier 首次提交 15 条会触发新 shape 的 CUDA graph
+        # 捕获与新 kernel 选择，只暖 1 条等于只暖了 batch=1 的路径（S2 开工前已定）。
+        warm_n = WARMUP_N if man.policy == "passthrough" else cfg.max_num_seqs
+        warm = asyncio.run(lg.warmup(base_url, pool, n=warm_n,
                                      max_tokens=WARMUP_MAX_TOKENS))
-        print(f"[warmup] {len(warm)} 条（不入统计）", flush=True)
+        print(f"[warmup] {len(warm)} 条（不入统计，max_tokens={WARMUP_MAX_TOKENS}）", flush=True)
 
         loop = lg.OpenLoop(base_url, plan, pool, run_id=man.run_id,
                            max_in_flight=man.max_in_flight, t0_ns=lg.now_ns())
@@ -603,6 +635,7 @@ def run_once(man: Manifest, *, db_path: Path, skip_guard: bool = False,
                 "kv_cache": info.get("kv_cache"),
                 "kv_cache_memory_bytes": cfg.kv_cache_memory_bytes,
                 "policy": cfg.policy,
+                "max_wait_ms": man.max_wait_ms,
                 "engine": info.get("engine"),
                 "host": cfg.host, "port": cfg.port,
             },

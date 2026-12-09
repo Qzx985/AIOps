@@ -32,6 +32,10 @@ class ServiceConfig:
     trust_remote_code: bool = False
     # S2：组批策略由服务层决定（D6）。passthrough = S1 语义，只用于回归对照。
     policy: str = "passthrough"
+    # S2：批未满时最多额外等多久（ms）。0 = 有多少拿多少。
+    # 它属于"策略参数"，由 run manifest 的 policy_config 预注册后经
+    # `--max-wait-ms` 传进来（不用这里的默认值做实验，默认 0 只服务于 passthrough）。
+    max_wait_ms: float = 0.0
     # S2：KV 池钉死。不设时靠 gpu_memory_utilization 反推，run 之间会漂
     # （2026-12-09 实测同一配置两次跑 20,992 vs 5,120 token，差 4 倍），
     # 而"批上限"直接由它决定，所以 S2 起必须钉死（ADR 0001 D-9/D-13）。

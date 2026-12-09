@@ -1,0 +1,35 @@
+# conf/runs/s2-smoke4-fcfs-w50-s101.yaml — S2 第 5 项：FCFS 组批器接上 max_wait
+#
+# 与 smoke3 的差异只有一处：policy_config.max_wait_ms = 50（预注册值，开工前已定）。
+# 负载、seed、服务配置完全相同，因此两次 run 的差值就是 max_wait 的代价——
+# 这是"等待 vs 填充"权衡的第一个实测点，不是 S3 实验数据（到达率尚未重标）。
+
+run_id: s2-smoke4-fcfs-w50-s101
+policy: fcfs
+seed: 101
+
+workload:
+  prompt_mix: short
+  arrival_rate_rps: 3.5
+  duration_s: 60
+  max_tokens: 64
+  max_in_flight: 64
+  long_ratio: 0.5
+  discard_start_s: 5          # 仍按 cap/λ 预注册；warmup 改填一批后必须复核，见 known_gaps
+
+# 策略参数：与 policy 一起预注册，跑完不许改（B.10）。
+# 放在这里而不是 conf/service/*.yaml，是为了让它进 manifest 哈希——
+# 放服务配置里会躲过预注册，变成"跑完再调"的入口。
+policy_config:
+  max_wait_ms: 50
+
+service_config: conf/service/pinned-kv.yaml
+
+model_revision: b968826d9c46dd6066d109eabc6255188de91218
+engine: vllm 0.34.0
+
+notes: |
+  S2 第 5 项验收：max_wait 定时器（批未满最多等 50 ms，满槽或超时即闭批）。
+  对照 smoke3（max_wait=0）看三件事：
+    ① 批大小是否从 1.03 抬起来；② queue_wait 是否整体上移 ~W；③ 边界是否仍单 step。
+  另：本 run 起 warmup 改填满一批（15 条），冷启动形态随之变化，discard_start_s 需复核。

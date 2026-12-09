@@ -87,16 +87,20 @@ class BarrierBatcher:
         max_num_seqs: int,
         spawn: Callable[[Any, Any], Awaitable[None]],
         policy: str = "fcfs",
+        max_wait_ms: float = 0.0,
         on_batch: Callable[[BatchMeta], Awaitable[None]] | None = None,
         log: Callable[[str], None] = print,
     ) -> None:
         if policy not in POLICIES:
             raise ValueError(f"未知 policy {policy!r}，只支持 {POLICIES}")
+        if max_wait_ms < 0:
+            raise ValueError(f"max_wait_ms 不能为负：{max_wait_ms}")
         self.engine = engine
         self.admit_q = admit_q
         self.max_num_seqs = max_num_seqs
         self.spawn = spawn
         self.policy = policy
+        self.max_wait_ms = max_wait_ms
         self.on_batch = on_batch
         self.log = log
         self._seq = 0
@@ -121,17 +125,46 @@ class BarrierBatcher:
         return max(0, self.max_num_seqs - self._inflight_n)
 
     async def _collect(self) -> list[Any]:
-        """等到有空槽，然后把**此刻已经在队列里**的都拿走（不等待填充）。"""
+        """等到有空槽 → 取第一条 → 按 `max_wait` 尽量凑满，凑不到就等到超时。
+
+        max_wait 的语义（预注册，跑完不许改）：
+          - 批**满了**（已用掉全部空槽）立刻闭批，不等满 max_wait；
+          - 队列里**还有**就直接拿，不睡；
+          - 队列**空了**才睡，最多睡到 deadline；期间来一条收一条。
+        所以 max_wait 是"批未满时最多额外等多久"，不是"每条请求固定等多久"。
+        它直接换成了延迟：`queue_wait` 会因此上一个台阶，必须如实报。
+
+        max_wait_ms=0 时退化为"有多少拿多少"（第 1 步的行为）。
+        """
         while self.free_slots() <= 0:
             self._slot_free.clear()
             await self._slot_free.wait()
         first = await self.admit_q.get()
         batch = [first]
-        limit = self.free_slots()      # 取完第一条后再读一次：期间可能刚好有批完成
-        while len(batch) < limit:
+
+        if self.max_wait_ms <= 0:
+            while len(batch) < self.free_slots():
+                try:
+                    batch.append(self.admit_q.get_nowait())
+                except asyncio.QueueEmpty:
+                    break
+            return batch
+
+        # 用 monotonic 而不是 perf_counter_ns：这里只做时长比较，
+        # 落库的时刻仍走 now_ns()，两套钟不混算。
+        deadline = time.monotonic() + self.max_wait_ms / 1000.0
+        while len(batch) < self.free_slots():
             try:
                 batch.append(self.admit_q.get_nowait())
+                continue
             except asyncio.QueueEmpty:
+                pass
+            remain = deadline - time.monotonic()
+            if remain <= 0:
+                break
+            try:
+                batch.append(await asyncio.wait_for(self.admit_q.get(), timeout=remain))
+            except asyncio.TimeoutError:
                 break
         return batch
 
@@ -191,6 +224,8 @@ class BarrierBatcher:
         tokens = [int(r.prompt_tokens or 0) for r in batch]
         waits = [max(0, formed_ns - r.enqueued_ns) if r.enqueued_ns else 0 for r in batch]
         oldest = max(range(len(batch)), key=lambda i: waits[i])
+        # 把生效的 max_wait 记进账本：不然事后无法判断"这批为什么这么小"
+        detail = {**detail, "max_wait_ms_cfg": self.max_wait_ms}
         return BatchMeta(
             batch_id=batch_id,
             policy=self.policy,
