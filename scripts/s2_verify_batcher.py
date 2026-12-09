@@ -110,32 +110,63 @@ async def t_wait_first() -> None:
     check("来一条就交一条（第 1 步没有 max_wait，不等待填充）", len(batch) == 1, f"{len(batch)} 条")
 
 
-async def t_serial() -> None:
-    """严格串行：第 1 批没跑完，第 2 批不许提交。"""
+async def t_slots() -> None:
+    """自由槽位：批内条数 = min(队列现有, 空槽)，没有空槽就不取。"""
+    async def take(cap: int, inflight: int, queued: int) -> list[FakeRec]:
+        q: asyncio.Queue = asyncio.Queue()
+        for r in make_recs(queued):
+            q.put_nowait(r)
+        b = BarrierBatcher(engine=FakeEngine(), admit_q=q, max_num_seqs=cap,
+                           spawn=lambda r, c: asyncio.sleep(0), log=lambda *_: None)
+        b._inflight_n = inflight
+        return await asyncio.wait_for(b._collect(), timeout=0.5)
+
+    got = await take(cap=5, inflight=0, queued=10)
+    check("空槽全空时按上限取（cap5 取 5）", len(got) == 5, f"{len(got)} 条")
+    got = await take(cap=5, inflight=3, queued=10)
+    check("只剩 2 个槽时只取 2（不许超 max_num_seqs）", len(got) == 2, f"{len(got)} 条")
+    got = await take(cap=5, inflight=0, queued=2)
+    check("队列不够时取满队列（不等待填充）", len(got) == 2, f"{len(got)} 条")
+
+    # 槽位全占时阻塞
     q: asyncio.Queue = asyncio.Queue()
-    for r in make_recs(6):
+    for r in make_recs(3):
+        q.put_nowait(r)
+    b = BarrierBatcher(engine=FakeEngine(), admit_q=q, max_num_seqs=5,
+                       spawn=lambda r, c: asyncio.sleep(0), log=lambda *_: None)
+    b._inflight_n = 5
+    task = asyncio.create_task(b._collect())
+    await asyncio.sleep(0.05)
+    check("槽位占满时阻塞等槽（不硬塞）", not task.done())
+    b._inflight_n = 4
+    b._slot_free.set()
+    got = await asyncio.wait_for(task, timeout=0.5)
+    check("腾出 1 个槽后立刻取 1 条", len(got) == 1, f"{len(got)} 条")
+
+
+async def t_no_serial() -> None:
+    """自由槽位：小批不必等前一批跑完就能提交（否则吞吐被批周期锁死）。"""
+    q: asyncio.Queue = asyncio.Queue()
+    for r in make_recs(2):          # 先来 2 条 -> 第 1 批
         q.put_nowait(r)
     eng = FakeEngine()
-    order: list[str] = []
-
-    async def spawn(rec: FakeRec, col: Any) -> None:
-        await asyncio.sleep(0.02)
-        order.append(rec.request_id)
-
-    b = BarrierBatcher(engine=eng, admit_q=q, max_num_seqs=3, spawn=spawn, log=lambda *_: None)
+    b = BarrierBatcher(engine=eng, admit_q=q, max_num_seqs=5,
+                       spawn=lambda r, c: asyncio.sleep(0.2), log=lambda *_: None)
     task = asyncio.create_task(b.run())
-    await asyncio.sleep(0.01)
-    check("第 1 批跑完之前，引擎只收到 1 次提交", len(eng.calls) == 1, f"{len(eng.calls)} 次")
-    await asyncio.sleep(0.08)
+    await asyncio.sleep(0.05)
+    for r in make_recs(2, prefix="s"):   # 第 1 批还在跑时再来 2 条 -> 第 2 批
+        q.put_nowait(r)
+    await asyncio.sleep(0.05)
+    check("两批同时在飞（没等前一批跑完）", len(eng.calls) == 2, f"{len(eng.calls)} 次：{eng.calls}")
+    check("在飞计数 = 两批条数之和", b._inflight_n == 4, str(b._inflight_n))
+    await asyncio.sleep(0.35)
+    check("批跑完后在飞计数归零", b._inflight_n == 0, str(b._inflight_n))
+    check("在飞数从未超过 max_num_seqs", b._inflight_n <= b.max_num_seqs)
     task.cancel()
     try:
         await task
     except asyncio.CancelledError:
         pass
-    check("两批按序提交（第 2 批在第 1 批之后）",
-          len(eng.calls) >= 2 and eng.calls[0] == ["r0", "r1", "r2"] and eng.calls[1] == ["r3", "r4", "r5"],
-          f"{eng.calls}")
-    check("批内请求全部完成才进下一批", order[:3] == ["r0", "r1", "r2"], f"{order[:3]}")
 
 
 async def t_meta() -> None:
@@ -240,7 +271,8 @@ def t_bad_policy() -> None:
 async def main() -> int:
     await t_collect_cap()
     await t_wait_first()
-    await t_serial()
+    await t_slots()
+    await t_no_serial()
     await t_meta()
     await t_ids_monotonic()
     await t_passthrough()

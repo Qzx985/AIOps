@@ -1,0 +1,35 @@
+# conf/runs/s2-smoke2-fcfs-s101.yaml — S2 第 1 步的第 2 次冒烟（不是 S3 实验数据）
+#
+# 目的只有一个：让 `scripts/s2_check_boundary.py` 有真数据可判——
+# 我们记的批次边界（batches.jsonl）与引擎侧 scheduled_ts 是否一致。
+#
+# run_id 刻意不带 m-/n-/f-/c-/a- 前缀：那几组是 S3/S4/S5 的实验矩阵（PLAN §6），
+# 冒烟 run 不能占用它们的位置，否则实验矩阵里会混进一条非实验数据。
+
+run_id: s2-smoke2-fcfs-s101
+policy: fcfs                  # 服务层 barrier 组批（conf/service/pinned-kv.yaml 里同值）
+seed: 101
+
+workload:
+  prompt_mix: short           # 200 tok 输入，与 n-s101 同档，便于横向看差异
+  arrival_rate_rps: 3.5       # mid 档（D-13）
+  duration_s: 60
+  max_tokens: 64
+  max_in_flight: 64
+  long_ratio: 0.5             # 仅 mixed 档生效
+  # 稳态窗口：仍按 cap/λ = 15/3.5 = 4.3 s → 取 5 s 预注册。
+  # 但组批会改变冷启动形态（交接单陷阱 7），这是第一个 fcfs run，
+  # 跑完必须用 scripts/window_stats.py 复核 5 s 是否仍然成立，不许沿用结论。
+  discard_start_s: 5
+
+service_config: conf/service/pinned-kv.yaml
+
+model_revision: b968826d9c46dd6066d109eabc6255188de91218
+engine: vllm 0.34.0
+
+notes: |
+  S2 第 1 步第 2 次冒烟：派发模型从「严格串行」改为「自由槽位」。
+  原因：串行下 TTFT ≈ 批周期/2 + prefill ≈ 1.1 s 起（smoke1 实测 p95 1841 ms），
+  SLO 250 ms 结构性不可达，且 max_wait 与串行互斥（稳定条件要求 W ≥ 1.27 s）。
+  探针 2 已证实：有 10 条在飞时提交新批仍是单 step、极差 0.000 ms、
+  prefill 只多 6.7 ms 且不与 decode 混步。本 run 用真实负载复核该结论。

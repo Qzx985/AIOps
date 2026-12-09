@@ -5,16 +5,24 @@
 max_wait 定时器是第 2 步、token 预算装箱是第 3 步、ledger 落库是第 4 步，这里都不做。
 
 组批规则（第 1 步，刻意最简）：
-  - 准入队列里有几条就拿几条，最多 `max_num_seqs`（= 引擎 --max-num-seqs，D8 同一上限）；
-  - 队列空就等第一条，**不做任何等待填充**——"等多久"是 max_wait 的职责，
-    现在先不引入它，否则第 1 步的边界数据会被一个未定参数污染；
-  - 严格串行：一批完全跑完才取下一批。这不是偷懒，是 barrier 的必然——
-    pause 冻结的是**全引擎**（PAUSED_ALL），上一批还在 decode 时冻结它等于自杀；
-    而背靠背提交又会被引擎并进同一个 step（实测两批 7+8 被并成 [10,5]），
-    边界当场失效。代价是没有流水线（D7 的尾效应因此更明显），必须如实报。
+  - **自由槽位派发**：只要 `max_num_seqs − 在飞数` 还有空槽就提交，不整批串行；
+  - 批内条数 = min(队列里现有的条数, 空槽数)，**不做等待填充**——"等多久凑批"
+    是 max_wait 的职责（第 2 步），现在先不引入，否则第 1 步的边界数据会被一个
+    未定参数污染；
+  - 队列空就等第一条。
 
-为什么不能"取一条就丢给引擎"（S1 的 passthrough 行为）：那样批次成员由引擎的
-continuous batching 决定，"填充/等待"无法归因，这正是 S2 要修的东西。
+**为什么不是严格串行**（2026-12-09 实测，s2-smoke-fcfs-s101）：
+串行下批大小只能等于"上一批跑完期间到达的条数"，系统自平衡在 n≈5.5，
+但 TTFT = 批周期/2 + prefill ≈ 1.1 s 起，SLO 250 ms 结构性不可达；
+更糟的是 max_wait 与它互斥：稳定条件 `1+λW ≥ λT` 在 λ=3.5、T=1.56 s 下
+要求 **W ≥ 1.27 s**，预注册的 50 ms 会把容量压到 0.73 rps（只有到达率的 1/5）。
+所以派发改成"有空槽就交"，批周期不再串行决定等待。
+
+**重叠不会弄脏 prefill**（探针 2 实测）：`enable_chunked_prefill=false` 时引擎
+不会把 prefill 与 decode 放进同一个 step——10 条在飞时提交 5 条新批，
+scheduled_ts 仍是单值、极差 0.000 ms，新批 prefill 150.3 ms（空引擎对照 143.6 ms），
+且 1500 个在飞输出里 0 个落在新批的 prefill 窗内。
+边界与"整批同时 prefill"因此同时成立。
 """
 
 from __future__ import annotations
@@ -93,6 +101,8 @@ class BarrierBatcher:
         self.log = log
         self._seq = 0
         self._inflight: set[asyncio.Task] = set()
+        self._inflight_n = 0
+        self._slot_free = asyncio.Event()
         self.batches: list[BatchMeta] = []
 
     # ---------------------------------------------------------------- 主循环
@@ -107,11 +117,18 @@ class BarrierBatcher:
                 if batch:
                     await self._submit_barrier(batch)
 
+    def free_slots(self) -> int:
+        return max(0, self.max_num_seqs - self._inflight_n)
+
     async def _collect(self) -> list[Any]:
-        """等第一条，然后把**此刻已经在队列里**的都拿走（不等待填充）。"""
+        """等到有空槽，然后把**此刻已经在队列里**的都拿走（不等待填充）。"""
+        while self.free_slots() <= 0:
+            self._slot_free.clear()
+            await self._slot_free.wait()
         first = await self.admit_q.get()
         batch = [first]
-        while len(batch) < self.max_num_seqs:
+        limit = self.free_slots()      # 取完第一条后再读一次：期间可能刚好有批完成
+        while len(batch) < limit:
             try:
                 batch.append(self.admit_q.get_nowait())
             except asyncio.QueueEmpty:
@@ -133,17 +150,22 @@ class BarrierBatcher:
 
         meta = self._meta(batch_id, batch, formed_ns, submit_ns, detail)
         self.batches.append(meta)
-
-        tasks = [asyncio.create_task(self.spawn(rec, col))
-                 for rec, col in zip(batch, collectors)]
-        self._inflight.update(tasks)
-        for t in tasks:
-            t.add_done_callback(self._inflight.discard)
-        # 严格串行：等整批结束才返回，下一批才可能被取走
-        await asyncio.gather(*tasks, return_exceptions=True)
-
         if self.on_batch is not None:
             await self.on_batch(meta)
+
+        # 自由槽位派发：不在这里等整批跑完，否则就退回串行了。
+        # 在飞数按"条"记（一个请求一个 task），批完成一条就还一个槽。
+        self._inflight_n += len(batch)
+        for rec, col in zip(batch, collectors):
+            task = asyncio.create_task(self.spawn(rec, col))
+            self._inflight.add(task)
+            task.add_done_callback(self._on_task_done)
+
+    def _on_task_done(self, task: asyncio.Task) -> None:
+        self._inflight.discard(task)
+        self._inflight_n = max(0, self._inflight_n - 1)
+        if self.free_slots() > 0:
+            self._slot_free.set()
 
     async def _submit_passthrough(self, rec: Any) -> None:
         """S1 语义：来一条交一条，不等返回。只用于回归对照，不是 S2 的组批策略。"""
