@@ -1,0 +1,32 @@
+# conf/runs/cal-12rps-budget-long-s101.yaml — 让 token 预算真正成为约束
+#
+# 短档（202 tok）下 15×202=3,030 远低于预算 16,384，实测批内 token 最大仅 1,414、
+# 跳过/老化/强制单发全为 0 —— 预算policy 与 fcfs 完全等价，装箱代码路径根本没被走到。
+# 长档（1000–1200 tok）下 15 条就接近 16,384，预算才开始咬人：
+# 装不下的长请求被退回、跳过计数累加、到 N=3 次置顶。这才是第 3 项的验收场景。
+
+run_id: cal-12rps-budget-long-s101
+policy: budget
+seed: 101
+
+workload:
+  prompt_mix: long            # 1000/1100/1200 三档长输入
+  arrival_rate_rps: 12
+  duration_s: 20
+  max_tokens: 64
+  max_in_flight: 256
+  long_ratio: 1.0
+  discard_start_s: 2
+
+policy_config:
+  max_wait_ms: 50
+  starvation_n: 3
+
+service_config: conf/service/pinned-kv-budget.yaml
+
+model_revision: b968826d9c46dd6066d109eabc6255188de91218
+engine: vllm 0.34.0
+
+notes: |
+  验证 token 预算装箱在 GPU 上真的生效：看批内 used_tokens 是否逼近 16,384、
+  n_skipped 是否 >0、n_aged_promoted 是否 >0，以及边界是否仍是单 step。
