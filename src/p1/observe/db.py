@@ -271,12 +271,48 @@ CONFIG_CHANGE_COLUMNS: tuple[str, ...] = (
     "note",
 )
 
+# actions 的列顺序（S6）。与 schema.sql 的表定义同序。
+# 账本是**只追加**的多行状态机：一行一次状态迁移，当前状态 = seq 最大那一行。
+ACTION_COLUMNS: tuple[str, ...] = (
+    "action_id",
+    "seq",
+    "ts_ns",
+    "status",
+    "actor",
+    "action_type",
+    "incident_id",
+    "proposal_json",
+    "expected_effect",
+    "rollback_plan",
+    "target_config_version",
+    "observe_window_s",
+    "observe_start_ns",
+    "observe_end_ns",
+    "undo_of_action_id",
+    "result_json",
+)
+
+# 状态机。只有这里允许的迁移才写得进库；其余一律在 append_action 里当场拒。
+# 为什么把它写成表而不是"靠自觉"：账本一旦允许"从 proposed 直接跳 executed"，
+# B.15 的人工闸门就形同虚设——那正是 C 红线要禁的事。
+ACTION_TRANSITIONS: dict[str, set[str]] = {
+    "proposed": {"approved", "rejected", "expired", "failed"},
+    "approved": {"executed", "failed", "expired"},
+    "executed": {"observed", "undone", "failed"},
+    "observed": {"undone"},
+    "undone": set(),
+    "rejected": set(),
+    "failed": set(),
+    "expired": set(),
+}
+
 
 REQUEST_INSERT_SQL = _insert_sql("requests", REQUEST_COLUMNS)
 BATCH_INSERT_SQL = _insert_sql("batches", BATCH_COLUMNS)
 INCIDENT_INSERT_SQL = _insert_sql("incidents", INCIDENT_COLUMNS)
 DIAGNOSIS_INSERT_SQL = _insert_sql("diagnoses", DIAGNOSIS_COLUMNS)
 CONFIG_CHANGE_INSERT_SQL = _insert_sql("config_changes", CONFIG_CHANGE_COLUMNS)
+ACTION_INSERT_SQL = _insert_sql("actions", ACTION_COLUMNS)
 
 
 # ============================================================================
@@ -458,6 +494,55 @@ class ObsDB:
                 "DELETE FROM diagnoses WHERE incident_id IN "
                 "(SELECT incident_id FROM incidents WHERE run_id = ?)",
                 (run_id,)).rowcount
+
+    # ---------------------------------------------------------------- actions（S6）
+    def current_action_state(self, action_id: str) -> sqlite3.Row | None:
+        """账本当前状态 = 该 action_id 里 seq 最大的那一行。没有行就是 None。
+
+        "当前状态"不做成一个可 UPDATE 的列（B.15）：那样会把"谁在什么时候批准"
+        覆盖掉，而那份覆盖痕迹恰恰是处置实验最需要的证据。
+        """
+        return self.conn.execute(
+            "SELECT * FROM actions WHERE action_id = ? ORDER BY seq DESC LIMIT 1",
+            (action_id,),
+        ).fetchone()
+
+    def append_action(self, row: Sequence[Any]) -> None:
+        """追加一行状态迁移，并在事务里检查 seq 连续与状态迁移合法性。
+
+        为什么是"追加一行"而不是"插入一条记录"：账本记的是**状态迁移**。
+        同一个 action_id 的 seq 必须从 0 开始逐 1 递增；seq=0 必须是 proposed；
+        之后每一步都必须在 `ACTION_TRANSITIONS` 允许的集合里。
+
+        **执行闸门的检查不在这里**：这里只保证"账本自身自洽"。
+        "没 approved 就不许执行"由调用方（run.py / s6_act）在动手之前查
+        `current_action_state`，并把拒绝写进 `failed` 行（见 conf/s6.yaml::ledger）。
+        """
+        vals = list(row)
+        if len(vals) != len(ACTION_COLUMNS):
+            raise ValueError(f"actions 行字段数 {len(vals)} != {len(ACTION_COLUMNS)}")
+        rec = dict(zip(ACTION_COLUMNS, vals, strict=True))
+        action_id, seq, status = rec["action_id"], int(rec["seq"]), rec["status"]
+
+        with self.tx() as c:
+            cur = c.execute(
+                "SELECT seq, status FROM actions WHERE action_id = ? "
+                "ORDER BY seq DESC LIMIT 1", (action_id,)).fetchone()
+            if cur is None:
+                if seq != 0:
+                    raise ValueError(f"{action_id}: 首行 seq 必须是 0，收到 {seq}")
+                if status != "proposed":
+                    raise ValueError(f"{action_id}: 首行必须是 proposed，收到 {status}")
+            else:
+                if seq != int(cur["seq"]) + 1:
+                    raise ValueError(
+                        f"{action_id}: seq 必须连续递增（当前 {cur['seq']}，收到 {seq}）")
+                allowed = ACTION_TRANSITIONS[str(cur["status"])]
+                if status not in allowed:
+                    raise ValueError(
+                        f"{action_id}: 不允许 {cur['status']} → {status}；"
+                        f"只允许 {sorted(allowed)}（人工闸门靠这条兜住）")
+            c.execute(ACTION_INSERT_SQL, vals)
 
     def insert_config_changes(self, rows: Iterable[Sequence[Any]]) -> int:
         rows = list(rows)

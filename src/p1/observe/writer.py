@@ -527,3 +527,157 @@ def diagnosis_row(
         evidence_json=json.dumps(evidence, ensure_ascii=False, sort_keys=True),
         notes=notes,
     )
+
+
+# ============================================================================
+# actions（S6）：处置账本，一行 = 一次状态迁移
+# ============================================================================
+
+ACTION_STATUSES: tuple[str, ...] = (
+    "proposed", "approved", "rejected", "executed", "observed", "undone",
+    "failed", "expired")
+ACTION_TYPES: tuple[str, ...] = (
+    "restore_config", "isolate_long", "resize_capacity", "noop")
+# 提议三件套。缺任何一件都不许进库：没有影响面就无法判断该不该批，
+# 没有回滚方案就无法保证"变更即事务"（B.15）。
+PROPOSAL_KEYS = ("impact", "expected_gain", "rollback")
+
+
+@dataclass
+class ActionRow:
+    """一行状态迁移。字段与 `actions` 表一一对应（顺序由 db.ACTION_COLUMNS 定）。"""
+
+    action_id: str
+    seq: int
+    ts_ns: int
+    status: str
+    actor: str | None
+    action_type: str
+    incident_id: str | None
+    proposal_json: str | None
+    expected_effect: str | None
+    rollback_plan: str | None
+    target_config_version: str | None
+    observe_window_s: float | None
+    observe_start_ns: int | None
+    observe_end_ns: int | None
+    undo_of_action_id: str | None
+    result_json: str | None
+
+    def params(self) -> tuple[Any, ...]:
+        return (self.action_id, self.seq, self.ts_ns, self.status, self.actor,
+                self.action_type, self.incident_id, self.proposal_json,
+                self.expected_effect, self.rollback_plan, self.target_config_version,
+                self.observe_window_s, self.observe_start_ns, self.observe_end_ns,
+                self.undo_of_action_id, self.result_json)
+
+
+def action_row(
+    *,
+    action_id: str,
+    seq: int,
+    ts_ns: int,
+    status: str,
+    action_type: str,
+    actor: str | None = None,
+    incident_id: str | None = None,
+    proposal: dict[str, Any] | None = None,
+    target_config_version: str | None = None,
+    observe_window_s: float | None = None,
+    observe_start_ns: int | None = None,
+    observe_end_ns: int | None = None,
+    undo_of_action_id: str | None = None,
+    result: dict[str, Any] | None = None,
+) -> ActionRow:
+    """拼一行状态迁移，并在写库前挡掉四类"看起来动过、其实没证据"的行。
+
+    与 schema 的 CHECK 是两层（同 incident_row / diagnosis_row）：schema 管"库里的
+    结构对不对"，这里管"这一行说不说得通，且错误信息说清是哪一条"。
+
+    尤其这三条，是 B.15 与 C 红线的执行点：
+
+    - **approved / rejected 的 actor 必须是 `human:*`**：脚本自批等于没有闸门。
+    - **executed 必须带目标配置版本与观察窗**：没有版本就不知道撤销回哪一版，
+      没有观察窗就无法证明"处置有效"。
+    - **undone 必须指回被撤销的动作**：否则撤销变成一次无出处的改动。
+
+    关于 `undo_of_action_id` 的方向：本项目的约定是**记"由哪个动作撤销"**
+    （该行属于被撤销的动作，指向自身没有信息量）。schema 注释写的是"指回被撤销的
+    动作"，两种读法都能自洽，但只有这一种同时满足"当前状态 = seq 最大行"。
+    """
+    if not action_id:
+        raise ValueError("action_id 非空")
+    if int(seq) < 0:
+        raise ValueError(f"{action_id}: seq 必须 >= 0")
+    if int(ts_ns) <= 0:
+        raise ValueError(f"{action_id}: ts_ns 必须是正的单调钟纳秒")
+    if status not in ACTION_STATUSES:
+        raise ValueError(f"{action_id}: 非法 status {status!r}")
+    if action_type not in ACTION_TYPES:
+        raise ValueError(f"{action_id}: 非法 action_type {action_type!r}")
+
+    prop_json = None
+    if status == "proposed":
+        if not proposal:
+            raise ValueError(f"{action_id}: 提议行必须带 proposal（影响面/预期收益/回滚）")
+        missing = [k for k in PROPOSAL_KEYS if not str(proposal.get(k) or "").strip()]
+        if missing:
+            raise ValueError(f"{action_id}: proposal 缺 {missing}（三件套不齐不许提）")
+        prop_json = json.dumps(proposal, ensure_ascii=False, sort_keys=True)
+
+    if status in ("approved", "rejected"):
+        if not actor or not str(actor).startswith("human:"):
+            # 这一条是 C 红线"未经人工 approve 直接执行即作废"的落地点
+            raise ValueError(
+                f"{action_id}: {status} 的 actor 必须是 human:<name>，收到 {actor!r}")
+    if status == "approved" and not target_config_version:
+        # 批准的对象是"切到哪一版"，不是一个抽象动作。不带目标版本的批准，
+        # 执行时只能靠猜，撤销时更回不去（B.15 的 undo 指针就断了）。
+        raise ValueError(
+            f"{action_id}: 批准行必须写明 target_config_version（批准的是切到哪一版）")
+    if status == "approved" and (observe_window_s is None or float(observe_window_s) <= 0):
+        # 同理：观察窗是方案的一部分。等执行时才定多长，等于"先干再想怎么验收"。
+        raise ValueError(f"{action_id}: 批准行必须写明 observe_window_s（观察窗是方案的一部分）")
+
+    if status == "executed":
+        if not target_config_version:
+            raise ValueError(f"{action_id}: 执行行必须带 target_config_version（否则撤销回不去）")
+        if observe_window_s is None or float(observe_window_s) <= 0:
+            raise ValueError(f"{action_id}: 执行行必须带正的 observe_window_s")
+        if observe_start_ns is None or int(observe_start_ns) <= 0:
+            raise ValueError(f"{action_id}: 执行行必须带 observe_start_ns")
+
+    if status == "observed":
+        if observe_end_ns is None or observe_start_ns is None:
+            raise ValueError(f"{action_id}: 观察结束行必须带起止时刻")
+        if int(observe_end_ns) <= int(observe_start_ns):
+            raise ValueError(f"{action_id}: 观察窗结束早于开始")
+
+    if status == "undone":
+        if not undo_of_action_id:
+            raise ValueError(f"{action_id}: 撤销行必须指回撤销它的动作")
+        if undo_of_action_id == action_id:
+            raise ValueError(f"{action_id}: 撤销行不能指向自己")
+
+    if status in ("failed", "expired") and not result:
+        raise ValueError(f"{action_id}: {status} 必须写 result（为什么失败/过期）")
+
+    return ActionRow(
+        action_id=action_id,
+        seq=int(seq),
+        ts_ns=int(ts_ns),
+        status=status,
+        actor=actor,
+        action_type=action_type,
+        incident_id=incident_id,
+        proposal_json=prop_json,
+        expected_effect=(proposal or {}).get("expected_gain"),
+        rollback_plan=(proposal or {}).get("rollback"),
+        target_config_version=target_config_version,
+        observe_window_s=None if observe_window_s is None else float(observe_window_s),
+        observe_start_ns=None if observe_start_ns is None else int(observe_start_ns),
+        observe_end_ns=None if observe_end_ns is None else int(observe_end_ns),
+        undo_of_action_id=undo_of_action_id,
+        result_json=None if result is None else json.dumps(
+            result, ensure_ascii=False, sort_keys=True),
+    )
