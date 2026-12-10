@@ -145,14 +145,23 @@ def segment_p95(store: Any, run_id: str, windows: list[int]) -> tuple[float | No
 
 
 def observe(store: Any, action_id: str, run_id: str, *, actor: str = "agent:s6") -> dict:
-    """观察窗闭合：算 after 段 p95，与处置前对比，追加 observed 行。"""
+    """观察窗闭合：算该动作的观察段 p95，与故障段对比，追加 observed 行。
+
+    **观察段取决于这是正向动作还是撤销**：
+    - 正向处置（apply）看 `after` 段（w3-w4），判据是"p95 是否明显低于故障段"；
+    - 撤销（undo）看 `undo` 段（w5-w6），判据是"是否回到故障段水平"。
+    用错段会把"撤销后的故障态"当成"处置后的好转"来读，数字全反。
+    """
     spec = _load_s6()
     seg = spec["timeline"]["segments"]
+    prop = _proposal_of(store, action_id)
+    is_undo = bool((prop.get("params") or {}).get("undo_of"))
+    watch_key = watch_segment(prop.get("params") or {})
     st = store.current_action_state(action_id)
     if st is None or str(st["status"]) != "executed":
         raise RuntimeError(f"{action_id}: 只有 executed 的动作能闭合观察窗"
                            f"（当前 {(str(st['status']) if st else '???')}）")
-    after_p95, n_after = segment_p95(store, run_id, list(seg["after"]))
+    after_p95, n_after = segment_p95(store, run_id, list(seg[watch_key]))
     fault_p95, n_fault = segment_p95(store, run_id, list(seg["fault"]))
     base_p95, n_base = segment_p95(store, run_id, list(seg["baseline"]))
     if after_p95 is None:
@@ -165,11 +174,23 @@ def observe(store: Any, action_id: str, run_id: str, *, actor: str = "agent:s6")
         "p95_after_ms": round(float(after_p95), 1),
         "n": {"baseline": n_base, "fault": n_fault, "after": n_after},
         "delta_pct_vs_fault": None if delta_pct is None else round(delta_pct, 1),
+        "watch_segment": watch_key,
         "effect_min_pct": spec["judgement"]["effect"]["effect_min_pct"],
-        "effect_met": (None if delta_pct is None
-                       else -delta_pct >= float(spec["judgement"]["effect"]["effect_min_pct"])),
+        "undo_tolerance_pct": spec["judgement"]["undo"]["tolerance_pct"],
         "segments": {k: list(v) for k, v in seg.items()},
     }
+    if is_undo:
+        # 撤销判据：|undo − fault| / mean ≤ 容差（"回到处置前"，不是"变得更好"）
+        tol = float(spec["judgement"]["undo"]["tolerance_pct"])
+        mean = (after_p95 + fault_p95) / 2 if fault_p95 else None
+        reg = abs(after_p95 - fault_p95) / mean * 100 if mean else None
+        result["undo_regression_pct"] = None if reg is None else round(reg, 1)
+        result["undo_regression_met"] = None if reg is None else reg <= tol
+        result["effect_met"] = None if reg is None else reg <= tol
+    else:
+        result["effect_met"] = (None if delta_pct is None
+                                else -delta_pct >= float(
+                                    spec["judgement"]["effect"]["effect_min_pct"]))
     cur = store.current_action_state(action_id)
     store.append_action(action_row(
         action_id=action_id, seq=int(cur["seq"]) + 1, ts_ns=int(cur["observe_start_ns"])
@@ -182,6 +203,15 @@ def observe(store: Any, action_id: str, run_id: str, *, actor: str = "agent:s6")
         + int(float(cur["observe_window_s"]) * timing.NS_PER_S),
         result=result).params())
     return result
+
+
+def watch_segment(params: dict[str, Any]) -> str:
+    """该动作的观察段：正向看 `after`（w3-w4），撤销看 `undo`（w5-w6）。
+
+    纯函数，便于自检：用错段会把"撤销后回到故障态"读成"处置后好转"，
+    数字方向全反，而这种错不会抛异常，只会安静地给出一个错的结论。
+    """
+    return "undo" if params.get("undo_of") else "after"
 
 
 def _load_s6() -> dict[str, Any]:

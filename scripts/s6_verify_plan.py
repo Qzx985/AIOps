@@ -161,6 +161,10 @@ def main() -> int:
                          (RuntimeError,))
 
             # ---------------------------------------------------- 观察窗
+            check("正向动作看 after 段（w3-w4），撤销看 undo 段（w5-w6）",
+                  execute.watch_segment({"config_key": "max_num_seqs"}) == "after"
+                  and execute.watch_segment({"undo_of": "x|apply"}) == "undo",
+                  "用错段不会抛异常，只会安静地给出方向相反的结论")
             expect_raise("只有 executed 的动作能闭合观察窗",
                          lambda: execute.observe(store, "a-test-s101|apply",
                                                  "a-test-s101"), (RuntimeError,))

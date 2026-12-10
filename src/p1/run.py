@@ -940,6 +940,14 @@ async def apply_action_plan(man: Manifest, base_url: str, store: obsdb.ObsDB,
                 break
             await asyncio.sleep((d - 50_000_000) / timing.NS_PER_S if d > 50_000_000
                                 else min(d, 5_000_000) / timing.NS_PER_S)
+        # 撤销之前先闭合被撤销动作的观察窗：它的 w3–w4 恰好在这一刻结束。
+        # 顺序不能反：undo 会把 apply 标成 undone（终态），之后再也写不进 observed 行，
+        # 而"处置有效吗"这个结论正是靠那条行。这是时序问题，不是状态机太严。
+        if item["undo_of"]:
+            closed = execute.observe(store, item["undo_of"], man.run_id, actor="agent:s6")
+            print(f"[observe] {item['undo_of']}: after p95 "
+                  f"{closed['p95_after_ms']} ms（故障段 {closed['p95_fault_ms']} ms，"
+                  f"差 {closed['delta_pct_vs_fault']}%）", flush=True)
         res = execute.apply(store, item["action_id"], base_url, run_id=man.run_id,
                             actor="agent:s6", undo_of=item["undo_of"])
         out.append({"at_s": item["at_s"], **res})
