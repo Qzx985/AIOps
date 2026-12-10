@@ -236,6 +236,12 @@ async def _persist_batch(app: FastAPI, meta: Any) -> None:
         fp.flush()
 
 
+# 长请求判定阈值（token）。取短档 200 与长档 1000 的中点，两侧各留 400 的余量。
+# 服务端**没有**客户端自报的类别（请求体只带 prompt / max_tokens / request_id），
+# 所以"长请求"只能按 tokenize 后的实测 token 数判——这也更符合"按长度排队"的本意。
+LONG_PROMPT_TOKENS = 600
+
+
 def build_app(config_path: str | None = None,
               overrides: dict[str, Any] | None = None,
               *, admin_limit: bool = False) -> FastAPI:
@@ -393,8 +399,11 @@ def build_app(config_path: str | None = None,
         rec.prompt_tokens = len(rec.prompt_ids)
         rec.enqueued_ns = now_ns()
         bt = getattr(app.state, "batcher", None)
+        # 服务端没有"客户端说的类别"：请求体只带 prompt / max_tokens / request_id，
+        # 类别是靠 tokenize 后的实测 token 数判的。阈值取短/长两档的中点
+        # （池子定义：short≈200，long≈1000–1200，见 loadgen.PromptPool.build）。
         if (bt is not None and bt.isolate_long_on
-                and rec.prompt_class == "long"):
+                and rec.prompt_tokens >= LONG_PROMPT_TOKENS):
             # 隔离开启时长请求走独立队列（S6 的第三类动作）。
             bt.admit_q_long.put_nowait(rec)
         else:
