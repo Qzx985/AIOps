@@ -150,6 +150,9 @@ def write(run_id: str, seed: int, name: str, cls: dict, dry: bool,
         "engine: vllm 0.34.0\n"
         f"{changes_block(cls['changes'])}"
         f"{plan_block(run_id)}"
+        # 判据版本进 manifest：它决定"这个处置算不算成功"，属于跑之前就该定死的东西。
+        # 新生成的 manifest 一律 v2（conf/s6_v2.yaml）；历史 34 份缺省即 1，逐字不变。
+        "judgement_spec_version: 2\n"
         f"notes: '{notes(cls, seed, base_rate)}'\n")
     p = RUNS / f"{run_id}.yaml"
     if dry:

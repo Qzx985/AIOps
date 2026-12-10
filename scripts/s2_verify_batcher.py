@@ -679,6 +679,106 @@ async def t_hot_limit() -> None:
           f"{len(got)} 条")
 
 
+async def t_isolate_slot_starvation() -> None:
+    """**一侧等槽时另一侧仍能发车**（S6 那条结论的回归用例）。
+
+    S6 实测（a-len-p3）：隔离把短 prefill 从 393 修到 255（生效），
+    却把短排队从 445 推到 1919（反噬）。根因不是"隔离错了"，是
+    `_collect` 里 `while free_slots() < need: await _slot_free.wait()` 占住整个主循环，
+    单循环设计下一侧等槽会饿死另一侧。
+
+    这个用例盯三件事，缺一件修法就不成立：
+      1. 空槽不够但**另一侧有活** → 截断发车，不阻塞；
+      2. 被截断的请求**退回队首且保序**（否则会被新流量持续插队，另一种饿死）；
+      3. 隔离**关闭**时行为与修复前逐位相同（仍然老实等够 need 个槽）——
+         34 份历史 run 与 G2 的边界证据都建立在这个行为上。
+    """
+
+    def mk(n: int, prefix: str) -> list[FakeRec]:
+        return make_recs(n, prefix=prefix)
+
+    async def build(inflight: int, free_target: int) -> BarrierBatcher:
+        """铺一个"短侧有 3 条在等、长侧有 2 条在等、只剩 free_target 个空槽"的局面。"""
+        b = BarrierBatcher(engine=FakeEngine(), admit_q=asyncio.Queue(),
+                           max_num_seqs=4, spawn=lambda r, c: asyncio.sleep(0),
+                           batch_target=2, log=lambda *_: None)
+        b.set_isolate_long(True, 2)
+        for r in mk(3, "S"):
+            b.admit_q.put_nowait(r)
+        for r in mk(2, "L"):
+            b.admit_q_long.put_nowait(r)
+        b._inflight_n = 4 - free_target
+        b._last_was_long = False          # 让 _pick_source 选长侧
+        return b
+
+    # ---- 1) 只剩 1 个空槽、长侧要 2 个、短侧有活 → 必须截断发车，不许阻塞
+    b = await build(inflight=3, free_target=1)
+    got = await asyncio.wait_for(
+        b._collect(b.admit_q_long, b._pending_long, True), timeout=0.5)
+    check("一侧等槽时另一侧仍能发车（长侧截断为 1 条，不占住循环）",
+          len(got) == 1 and got[0].request_id == "L0", f"发出 {[r.request_id for r in got]}")
+    check("截断的余下退回 pending 队首且保序",
+          [r.request_id for r, _ in b._pending_long] == ["L1"],
+          f"pending_long={[r.request_id for r, _ in b._pending_long]}")
+    check("截断事实进账本（timing 里能查到为什么这批变小）",
+          b._last_pack.get("truncated_to_free_slots") == 1
+          and b._last_pack.get("truncated_back_to_pending") == 1,
+          str({k: v for k, v in b._last_pack.items() if k.startswith("truncated")}))
+
+    # ---- 2) 短侧接着也能发车（这就是"没被饿死"）
+    got_s = await asyncio.wait_for(b._collect(b.admit_q, b._pending, False), timeout=0.5)
+    check("轮到另一侧时它也能发车（短侧拿到批）",
+          len(got_s) >= 1 and got_s[0].request_id == "S0",
+          f"短侧发出 {[r.request_id for r in got_s]}")
+
+    # ---- 3) 空槽为 0 时仍然要等（没槽可发时截断无意义，不许空转出 0 条批）
+    b0 = await build(inflight=4, free_target=0)
+    t0 = asyncio.create_task(b0._collect(b0.admit_q_long, b0._pending_long, True))
+    await asyncio.sleep(0.05)
+    check("空槽为 0 时不发空批（继续等，不空转）", not t0.done())
+    b0._inflight_n = 3
+    b0._slot_free.set()
+    got0 = await asyncio.wait_for(t0, timeout=0.5)
+    check("槽一腾出来就发车", len(got0) == 1, f"{[r.request_id for r in got0]}")
+
+    # ---- 4) 隔离关闭：行为与修复前一致 —— 仍然等够 need 个槽，不截断。
+    # 这一条是"零回归"的保证，不是可选项。
+    b2 = BarrierBatcher(engine=FakeEngine(), admit_q=asyncio.Queue(),
+                        max_num_seqs=4, spawn=lambda r, c: asyncio.sleep(0),
+                        batch_target=2, log=lambda *_: None)
+    for r in mk(2, "S"):
+        b2.admit_q.put_nowait(r)
+    b2._inflight_n = 3                     # 只剩 1 槽，但 need=2
+    t2 = asyncio.create_task(b2._collect(b2.admit_q, b2._pending, False))
+    await asyncio.sleep(0.05)
+    check("隔离关闭时**不截断**（仍然等够 batch_target 个槽，行为与修复前一致）",
+          not t2.done(), "截断只在另一侧有活时才触发")
+    b2._inflight_n = 2                     # 腾到 2 个槽
+    b2._slot_free.set()
+    got2 = await asyncio.wait_for(t2, timeout=0.5)
+    check("隔离关闭时等够槽后按 batch_target 整批发出", len(got2) == 2,
+          f"{[r.request_id for r in got2]}")
+
+    # ---- 5) 不丢请求：截断前后总条数守恒
+    b3 = await build(inflight=3, free_target=1)
+    before = (b3.admit_q.qsize() + b3.admit_q_long.qsize() + len(b3._pending)
+              + len(b3._pending_long))
+    k = await asyncio.wait_for(b3._collect(b3.admit_q_long, b3._pending_long, True),
+                               timeout=0.5)
+    after = (b3.admit_q.qsize() + b3.admit_q_long.qsize() + len(b3._pending)
+             + len(b3._pending_long) + len(k))
+    check("截断不丢请求（发出 + 留下 == 原有）", before == after,
+          f"{before} → {after}")
+
+    # ---- 6) 空槽够时不许截断（截断是例外路径，不许变成常态）
+    b4 = await build(inflight=1, free_target=3)
+    got4 = await asyncio.wait_for(b4._collect(b4.admit_q_long, b4._pending_long, True),
+                                  timeout=0.5)
+    check("空槽够时按 target 整批发（不触发截断）",
+          len(got4) == 2 and "truncated_to_free_slots" not in b4._last_pack,
+          f"{len(got4)} 条")
+
+
 async def main() -> int:
     await t_collect_cap()
     await t_wait_first()
@@ -694,6 +794,7 @@ async def main() -> int:
     await t_pause_degraded()
     await t_hot_limit()
     t_bad_policy()
+    await t_isolate_slot_starvation()
     print(f"\n共 {TOTAL} 项，PASS {TOTAL - len(FAILS)}，FAIL {len(FAILS)}")
     return 0 if not FAILS else 1
 

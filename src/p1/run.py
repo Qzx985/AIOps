@@ -65,6 +65,10 @@ MANIFEST_KEYS = {
     # 所以这里只写"第 at_s 秒执行哪个 action_id"，不写它要改什么——
     # 改什么只能从账本读，这样"批准"才真的是执行的前提（ADR 0007 D-38）。
     "action_plan",
+    # S6 v2：本 run 的观察窗按**哪一版判据**闭合（`conf/s6.yaml`=1 / `conf/s6_v2.yaml`=2）。
+    # 必须写进 manifest 而不是靠命令行开关：判据版本决定"这个处置算不算成功"，
+    # 属于跑之前就该定死的东西（B.10）。缺省 1 是为了让 34 份历史 manifest 逐字不变。
+    "judgement_spec_version",
 }
 # 策略参数（S2）：与 policy 一起预注册，跑完不许改。
 # max_wait 决定"等待"与"填充"的权衡，放在服务配置里会让它躲过 manifest 哈希，
@@ -125,6 +129,8 @@ class Manifest:
     config_changes: list[dict[str, Any]] = field(default_factory=list)
     # S6：到点执行的已批准处置动作
     action_plan: list[dict[str, Any]] = field(default_factory=list)
+    # S6 v2：观察窗按哪一版判据闭合。1 = conf/s6.yaml（历史口径），2 = conf/s6_v2.yaml
+    judgement_spec_version: int = 1
 
     @property
     def fault_phase_start_s(self) -> float | None:
@@ -164,6 +170,15 @@ class Manifest:
         changes = _parse_config_changes(raw.get("config_changes"), p)
         _check_changes_vs_policy(str(raw["policy"]), changes, p)
         plan = _parse_action_plan(raw.get("action_plan"), p)
+        spec_ver = int(raw.get("judgement_spec_version") or 1)
+        if spec_ver not in (1, 2):
+            raise ValueError(
+                f"judgement_spec_version 只支持 1（conf/s6.yaml）或 2（conf/s6_v2.yaml），"
+                f"拿到 {spec_ver}（{p}）")
+        if spec_ver != 1 and not plan:
+            raise ValueError(
+                f"judgement_spec_version={spec_ver} 但 manifest 没有 action_plan："
+                f"判据版本只在有处置动作时才有意义（{p}）")
         return cls(
             run_id=str(raw["run_id"]),
             policy=str(raw["policy"]),
@@ -191,6 +206,7 @@ class Manifest:
             phases=phases,
             config_changes=changes,
             action_plan=plan,
+            judgement_spec_version=spec_ver,
         )
 
 
@@ -977,11 +993,9 @@ def close_action_windows(man: Manifest, store: obsdb.ObsDB,
         if item["undo_of"]:
             continue
         try:
-            r = execute.observe(store, aid, man.run_id, actor="agent:s6")
-            print(f"[observe] {aid}: after p95 {r['p95_after_ms']} ms "
-                  f"（故障段 {r['p95_fault_ms']} ms，差 {r['delta_pct_vs_fault']}%，"
-                  f"{'达到' if r['effect_met'] else '未达到'} "
-                  f"{r['effect_min_pct']}% 门槛）", flush=True)
+            r = execute.observe(store, aid, man.run_id, actor="agent:s6",
+                                spec_version=man.judgement_spec_version)
+            print(_observe_line(r), flush=True)
         except RuntimeError as e:
             print(f"[observe-fail] {aid}: {e}", flush=True)
             continue
@@ -997,13 +1011,29 @@ def close_action_windows(man: Manifest, store: obsdb.ObsDB,
         if not item["undo_of"]:
             continue
         try:
-            r = execute.observe(store, item["action_id"], man.run_id, actor="agent:s6")
-            print(f"[observe] {item['action_id']}: undo 段 p95 {r['p95_after_ms']} ms vs "
-                  f"故障段 {r['p95_fault_ms']} ms，回归 "
-                  f"{r.get('undo_regression_pct')}%"
-                  f"（容差 {r['undo_tolerance_pct']}%）", flush=True)
+            r = execute.observe(store, item["action_id"], man.run_id, actor="agent:s6",
+                                spec_version=man.judgement_spec_version)
+            print(_observe_line(r), flush=True)
         except RuntimeError as e:
             print(f"[observe-fail] {item['action_id']}: {e}", flush=True)
+
+
+def _observe_line(r: dict[str, Any]) -> str:
+    """Observed 行的终端摘要。v1/v2 的键不同，所以按 `spec_version` 分两句写——
+    不是为了好看，是为了不让人从终端读到"这版没有的字段"而以为它是 0。"""
+    if int(r.get("spec_version") or 1) >= 2:
+        j = r.get("judgement") or {}
+        seg = j.get("effect") if r.get("watch_segment") == "after" else j.get("undo")
+        tag = {"pass": "成立", "fail": "不成立", "not_measured": "判不了"}.get(
+            j.get("verdict"), j.get("verdict"))
+        return (f"[observe/v2] {r.get('run_id')} 段={r.get('watch_segment')} "
+                f"p95={r['p95_ms'].get(r.get('watch_segment'))} ms"
+                f"（基线 {r['p95_ms'].get('baseline')} / 故障 {r['p95_ms'].get('fault')}）"
+                f" 判定={tag} fail_mode={j.get('fail_mode')}"
+                f"{'' if not j.get('reason') else ' — ' + str(j['reason'])}")
+    return (f"[observe] after p95 {r['p95_after_ms']} ms"
+            f"（故障段 {r['p95_fault_ms']} ms，差 {r['delta_pct_vs_fault']}%，"
+            f"{'达到' if r['effect_met'] else '未达到'} {r['effect_min_pct']}% 门槛）")
 
 
 def run_once(man: Manifest, *, db_path: Path, skip_guard: bool = False,

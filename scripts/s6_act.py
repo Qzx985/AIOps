@@ -82,14 +82,23 @@ def cmd_execute(store: obsdb.ObsDB, args: argparse.Namespace) -> int:
 
 def cmd_observe(store: obsdb.ObsDB, args: argparse.Namespace) -> int:
     try:
-        res = execute.observe(store, args.action_id, args.run_id)
+        res = execute.observe(store, args.action_id, args.run_id,
+                              spec_version=int(args.spec_version))
     except RuntimeError as e:
         print(f"[拒绝闭合] {e}")
         return 3
     print(json.dumps(res, ensure_ascii=False, indent=2))
-    print(f"[observed] {args.action_id}: after p95 {res['p95_after_ms']} ms，"
-          f"相对故障段 {res['delta_pct_vs_fault']}%，"
-          f"{'达到' if res['effect_met'] else '未达到'} {res['effect_min_pct']}% 门槛")
+    if int(res.get("spec_version") or 1) >= 2:
+        j = res.get("judgement") or {}
+        seg = j.get("effect") if res.get("watch_segment") == "after" else j.get("undo")
+        print(f"[observed/v2] {args.action_id}: 段={res.get('watch_segment')} "
+              f"p95={res['p95_ms'].get(res.get('watch_segment'))} ms，"
+              f"判定={j.get('verdict')}，fail_mode={j.get('fail_mode')}，"
+              f"依据={seg}")
+    else:
+        print(f"[observed] {args.action_id}: after p95 {res['p95_after_ms']} ms，"
+              f"相对故障段 {res['delta_pct_vs_fault']}%，"
+              f"{'达到' if res['effect_met'] else '未达到'} {res['effect_min_pct']}% 门槛")
     return 0
 
 
@@ -112,6 +121,9 @@ def main() -> int:
     o = sub.add_parser("observe", help="闭合观察窗")
     o.add_argument("--action-id", required=True)
     o.add_argument("--run-id", required=True)
+    o.add_argument("--spec-version", type=int, default=1, choices=(1, 2),
+                   help="判据版本：1=conf/s6.yaml（历史口径），2=conf/s6_v2.yaml。"
+                        "v2 的结论会带 spec_version=2 写进账本，事后可分")
 
     args = ap.parse_args()
     with obsdb.ObsDB() as store:

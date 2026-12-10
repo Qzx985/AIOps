@@ -1,0 +1,350 @@
+# conf/s6_v2.yaml — S6 判据第二版（预注册）
+#
+# 规则：本文件必须在**判 a-* 新数据之前** commit（AGENT.md B.10）。
+# 与 `conf/s6.yaml`（v1）**并列存在**，v1 一字不改、历史数字不重算。
+#
+# 这份文件只改一件事：**判据**。时段结构（111 s / 7 整窗）、三类动作、
+# 账本语义、人工闸门、评估单位全部沿用 v1（ADR 0007 D-35~D-39 不重开）。
+#
+# 为什么要 v2 —— v1 的三条判据里两条把不稳定的量当了分母（S6 报告 §5.2/§5.3）：
+#   · 故障段的绝对水平在两次运行间能差 2.3 倍（509.5 vs 1171.4，同配置不同 seed），
+#     所以一切"相对故障段"的量（降幅百分比、撤销回归）都不可复现；
+#   · 处置后的**绝对**水平稳得惊人（227.8–232.4，极差 2.0%），
+#     它相对**基线**的偏移只有 −0.6%~+6.8%，同样稳。
+# 结论：拿 baseline 当锚，不拿 fault 当分母。
+#
+# 本文件**不能**用来给 S6 已跑的 4 组翻案：那是"跑完数据改阈值"（AGENT.md C 红线）。
+# v2 只对新数据（S7 holdout / 补跑）生效；对已有数据只能用 v1 判，
+# 复判结果只能作附录，且必须写明"判据是在看过这 4 组之后写的，不构成独立验证"。
+
+version: 2
+created_at: "2026-12-10"
+preregistered: true
+phase: S6
+supersedes: conf/s6.yaml
+applies_to: new_runs_only          # 不给历史数据翻案
+status: active                     # 2026-12-10 用户拍板「先出 s6_v2 修判据」
+
+provenance:
+  decisions_from: |
+    2026-12-10 由用户拍板三件事：
+    ① 先出 s6_v2 修判据，G6 按 v1 判据冻结为「不通过」；
+    ② isolate_long 走「等槽时截断本批」（不是槽位分区）；
+    ③ 可复现性判据改成「相对基线」。
+  constants_from:
+    - "conf/s6.yaml（v1：时段/动作/账本，未改）"
+    - "conf/slo_v3.yaml（三条阈值 350 / 200 / 1%，未改）"
+    - "docs/reports/S6-stage-report.md §5.2 / §5.3 / §5.4"
+    - "本轮复核：四条 run 的四段 p95 由 execute.segment_p95 从库里重算，与报告逐位吻合"
+  no_per_run_tuning: true
+
+# ============================================================================
+# §0 实测证据（阈值不是拍的，每条都能追回 run_id 与窗口）
+# ============================================================================
+#
+# 段 p95 一律 `short.ttft_ms.p95`，段内整窗池化；n 为段内 success 条数。
+# 复算路径：src/p1/agent/execute.py::segment_p95 → src/p1/metrics/timing.py::pct（B.8 唯一口径）。
+
+evidence:
+  segments_p95_ms:                 # 本轮从 artifacts/obs/p1.db 重算，只读
+    a-conc-s101:        {baseline: {p95: 229.1, n: 36}, fault: {p95: 509.5,  n: 77},
+                         after:    {p95: 227.8, n: 81}, undo:  {p95: 654.1,  n: 81}}
+    a-conc-s103:        {baseline: {p95: 224.2, n: 44}, fault: {p95: 1171.4, n: 85},
+                         after:    {p95: 232.4, n: 78}, undo:  {p95: 1212.7, n: 87}}
+    a-arrival-p17-s101: {baseline: {p95: 221.8, n: 23}, fault: {p95: 754.1,  n: 99},
+                         after:    {p95: 230.6, n: 101}, undo: {p95: 1018.1, n: 112}}
+    a-arrival-p32-s101: {baseline: {p95: 216.4, n: 23}, fault: {p95: 488.4,  n: 88},
+                         after:    {p95: 231.2, n: 98},  undo: {p95: 708.3,  n: 100}}
+    a-arrival-s101:     {note: "基座错（10 槽 @2.67 rps 的 w0 已 638 ms），作废，不进任何判据"}
+
+  derived:                         # 判据的三个量，两套分母并列，用来证明"换分母"的必要
+    after_minus_baseline_pct:      # |after−base|/base —— v2 的分子，稳
+      a-conc-s101: -0.6
+      a-conc-s103: 3.7
+      a-arrival-p17-s101: 4.0
+      a-arrival-p32-s101: 6.8
+      spread_pp: 7.4               # 极差 7.4 pp，最坏单点 6.8%（判据用单点）
+    undo_over_baseline_x:          # undo/base —— v2 的撤销判据，稳
+      a-conc-s101: 2.85
+      a-conc-s103: 5.41
+      a-arrival-p17-s101: 4.59
+      a-arrival-p32-s101: 3.27
+      min_x: 2.85
+    undo_vs_fault_pct:             # v1 的撤销判据（|undo−fault|/mean），不稳
+      a-conc-s101: 24.9            # 贴线过
+      a-conc-s103: 3.5
+      a-arrival-p17-s101: 29.8     # 越线
+      a-arrival-p32-s101: 36.8     # 越线
+      verdict_v1: "2/4 过、2/4 越线 —— 而这 4 组在事件层面全部成立（见下）"
+    fault_over_baseline_x:         # 故障段的倍数，跨 run 差 2.4 倍 —— v1 的分母就在这上面
+      a-conc-s101: 2.22
+      a-conc-s103: 5.22
+      a-arrival-p17-s101: 3.40
+      a-arrival-p32-s101: 2.26
+    baseline_stability: "216.4–229.2，极差 5.8%（mean≈222.9）—— 比 fault 的 2.4 倍稳一个量级"
+
+  event_level:                     # **越线窗数**（段内有告警行的不同窗口数），不是事件头数
+    a-conc-s101:        {baseline: 0, fault: 1, after: 0, undo: 1}
+    a-conc-s103:        {baseline: 0, fault: 2, after: 0, undo: 2}
+    a-arrival-p17-s101: {baseline: 0, fault: 2, after: 0, undo: 2}
+    a-arrival-p32-s101: {baseline: 0, fault: 2, after: 0, undo: 2}
+    a-len-p3-s101:      {baseline: 0, fault: 2, after: 2, undo: 2}   # 负结果：处置段没静默
+    source_note: |
+      全部读库（`python scripts/s6_rejudge.py --spec-version 2`），规则为 conf/slo_v3.yaml 现行三条。
+      a-arrival 四条与 a-len 两条的 incidents 是本轮才补落库的：它们从没跑过 `s4_diagnose`，
+      表是空的 —— 那不是"没告警"，是"没判过"。补跑是离线的确定性派生（规则 + 已 commit 的阈值），
+      `requests` / `batches` / `config_changes` / `actions` 一字未动。
+    why_windows_not_heads: |
+      **判据必须数越线窗，不能数事件头 —— 这是写完第一版判据之后踩出来的。**
+      S4 的事件合并会把相邻窗按 `event_key` 并进同一条链，`merged_into` 指向前一条。
+      于是"处置段一直在越线"可以表现为"处置段事件头数 = 0"：
+      `a-len-p3` 的 w3/w4 实测 short p95 = 2201 / 1349 ms（两个窗都在越线），
+      但两条告警被并进了 w01 的事件，处置段的事件头数是 **0**。
+      用头数判"静默"，会把"一直在坏"读成"安静了" —— 而那恰好是"处置有效"的方向。
+      数窗（`COUNT(DISTINCT window_start_ns)`）不受合并影响，这才是在数"有没有坏"。
+      这次是 p95 那条判据兜住了 a-len-p3，纯属运气：两条判据本来是 AND，其中一条失灵时
+      另一条还在，但换成"p95 恰好回到基线、故障却在事件层面持续"的情况就会漏。
+
+# ============================================================================
+# §1 时段结构（沿用 v1 / D-35，不改）
+# ============================================================================
+
+timeline:
+  duration_s: 111
+  discard_start_s: 6
+  window_s: 15
+  segments:
+    baseline: [0]
+    fault: [1, 2]
+    after: [3, 4]
+    undo: [5, 6]
+  onset_s: 21
+  action_at_s: 51
+  undo_at_s: 81
+  unchanged_from_v1: |
+    段边界仍在窗口边界上、7 个整窗无残窗（v1 §2）。v2 只换判据，
+    不动时段——动了就没法和 v1 的 4 组并列报。
+
+# ============================================================================
+# §2 判据（v2 的全部改动都在这里）
+# ============================================================================
+
+judgement:
+  spec_version: 2
+  metric: short.ttft_ms.p95
+  pooling: 段内整窗请求合并成一个样本集算一个 p95
+  anchor: baseline                 # ← 一句话版本：锚是 baseline，不是 fault
+
+  # ---- 2.1 故障必须先被证明成立（否则"处置有效"毫无意义）----
+  fault_valid:
+    rule: "p95(fault) >= max(abs_floor_ms, rel_floor × p95(baseline))"
+    abs_floor_ms: 350              # 直接复用 conf/slo_v3.yaml 的 short.ttft 阈值，不新造数
+    rel_floor: 1.5
+    why: |
+      两个条件都要：绝对下限保证"确实越了告警线"，相对下限保证"确实比自己的基线高"。
+      只留绝对值时，一个天生就慢的基座（如 a-arrival-s101 的 638 ms）会"免检通过"；
+      只留相对值时，基线抖动本身就能造出 1.5 倍。
+    measured_margin: |
+      四组 fault 对 max(350, 1.5×base) 的余量：
+        a-conc-s101        509.5 / 350 = 1.40×（1.5×229.1=343.7，绝对线 350 生效）
+        a-conc-s103       1171.4 / 350 = 3.35×
+        a-arrival-p17      754.1 / 350 = 2.15×
+        a-arrival-p32      488.4 / 350 = 1.40×
+      最小余量 1.40×（p32）。另：四组的 fault/base 倍数是 2.22/5.22/3.40/2.26，
+      都过 1.5×，所以本组数据里两条门槛是"绝对线在起作用"而不是"相对线在起作用"——
+      这正是保留相对线的理由：换一个天生慢的基座时，接管的会是它。
+    not_measured_if_failed: |
+      故障没成立 → 本 run 不判处置效果，记 `fail_mode=no_fault`。
+      不许把"没坏过"写成"治好了"。
+
+  # ---- 2.2 处置效果：回到基线，且告警静默 ----
+  effect:
+    rule: "|p95(after) − p95(baseline)| / p95(baseline) <= tolerance_pct/100"
+    tolerance_pct: 10
+    event_criterion: "after 段（w3+w4）越线窗数 == 0（数窗，不数事件头）"
+    both_required: true
+    why_tolerance_10: |
+      实测最坏 6.8%（a-arrival-p32），10% 留 1.47× 余量。
+      为什么不取 5%：基线自身的跨 run 极差就是 5.8%（216.4–229.2），
+      5% 的门槛比噪声还小，等于把判据写成"两次跑必须一模一样"——S5 已证明那不可能。
+      为什么不取 15%：15% 是 v1 相对 fault 的门槛，量纲不同，不能平移过来。
+    why_both: |
+      单看 P95 会被"故障没发生"骗过（after≈base 恒成立）；单看事件会被
+      "窗口粒度太粗、故障刚好落在边界"骗过。两个同时成立才算效果。
+    direction_note: |
+      **"回到基线"本身就是效果**，不需要再要求"降幅 ≥ X%"。
+      因为 fault_valid 已经先证明了故障确实把 P95 抬到了 1.5×base 以上，
+      after 回到 base ±10% 就意味着至少把抬升消掉了 —— 降幅是被推出来的，不是判出来的。
+
+  # ---- 2.3 撤销：回到故障态（D-37），且告警重现 ----
+  undo:
+    rule: "p95(undo) >= undo_rel_floor × p95(baseline)"
+    undo_rel_floor: 1.5
+    event_criterion: "undo 段（w5+w6）越线窗数 >= 1（数窗，不数事件头）"
+    both_required: true
+    meaning: |
+      "指标可回" = 回到**处置前**（= 故障态），不是回到正常。撤销是放弃这次处置。
+      这一点极易读反，报告必须显式写（v1 D-37 已写，v2 沿用）。
+    why_not_fault_ratio: |
+      v1 的 |undo−fault|/mean ≤ 25% 对增长型故障结构性失效（S6 报告 §5.3）：
+      故障段是"从 onset 累积 30 s"的值，不是稳态；撤销段从接近零重新累积 30 s，
+      两者之差取决于故障增长率而不是撤销有效性。实测 24.9/3.5/29.8/36.8 —— 2/4 越线，
+      而这 4 组的撤销在事件层面**全部成立**（fault 报 → after 静默 → undo 又报）。
+    why_1p5: |
+      实测 undo/base = 2.85/5.41/4.59/3.27，最小 2.85×。取 1.5× 留 1.9× 余量。
+      1.5× 与 fault_valid 的 rel_floor 同一个数不是巧合：撤销成立 ⇔ 故障重现，
+      所以两者对 baseline 的倍数门槛应当同量级；写成两个不同的数会让人以为是两个现象。
+    second_was_wrong: |
+      **v1 的 `undo.second`（"撤销后不再新发 incident"）是错的，v2 删除它。**
+      它与 D-37 自相矛盾：撤销=回到故障态，告警本来就该回来。实测 w1 报 → w3/w4 静默 → w5/w6 又报。
+      这不是"撤销没生效"，这正是"撤销生效了"的证据。
+
+  # ---- 2.4 可复现：两个 seed 各自成立，且绝对水平接近 ----
+  reproducibility:
+    rule: "同一动作类别的两个 seed：①各自单独通过 fault_valid + effect + undo；②两 run 的 after 绝对 p95 相对差 <= after_abs_diff_pct"
+    after_abs_diff_pct: 10
+    why: |
+      可复现的对象只能是"同配置、不同 seed"。实测 conc 两条 after=227.8/232.4，
+      相对差 **2.0%**；arrival 两档（3.5/3.2）after=230.6/231.2，相对差 0.3%——
+      但这两条**不是同配置两 seed**（阶跃高度不同），不能拿来当可复现性证据，只报"两档都成立"。
+    exempt_ratios: |
+      **一切以 fault 为分母的比值退出判据，只留附录。** 包括 v1 的 ±20 个百分点。
+      v1 实测 −55.3% vs −80.2%（24.9 pp）——差的不是处置，是 fault 段自己（509 vs 1171）。
+    appendix_only:
+      - "相对 fault 的降幅百分比（v1 的可复现判据）：−55.3% / −80.2% / −69.4% / −52.7%"
+      - "相对 fault 的撤销回归（v1 的 undo 判据）：24.9% / 3.5% / 29.8% / 36.8%"
+      - 说明: "两条都只作附录。附录里的数不许参与通过/不通过判定。"
+
+  exclude:
+    - "段内样本 < 20 的窗（判不了，同 slo_v3 的 min_samples）"
+    - "`fail_mode` 非空的 run"
+
+# ============================================================================
+# §3 前置条件：判据在什么情况下"判不了"（而不是"不通过"）
+# ============================================================================
+
+prerequisites:
+  diagnose_required: |
+    处置组 run **必须**跑过 `s4_diagnose.py --write`，否则事件判据（§2 的 event_criterion）
+    一律记 `fail_mode=not_measured`，**不许当成通过，也不许当成不通过**。
+    理由：S6 的 5 个处置 run 从没诊断过，incidents 是空表——空表不等于"没告警"。
+    诊断是纯离线的确定性派生（规则 + conf/slo_v3），不占 GPU，可以随时补。
+  incidents_must_be_persisted: |
+    判定只能读**库里**的 incidents，不许读 dry-run 的内存结果。
+    S6 最贵的一课就是"内存里算出来的数会恰好支持你的结论"（报告 §5.1）。
+  min_samples: 20
+  min_samples_scope: |
+    **两个层级分别管两件事，不要混：**
+      · 段 p95 的样本门槛 —— 按**段**计（after 是 w3+w4 合池，n 是两窗之和）；
+      · 事件检出 —— 按**窗**计，由规则引擎自己判"判不了"（conf/slo_v3 的 min_samples，
+        实测 a-len-p3 的 w5 就因 short n=16 被判"判不了"）。
+    段级门槛只看段，是因为一个 2 窗的段只有 70 条样本时，拿单窗 n=16 去否掉整段，
+    等于让"某一窗短了点"变成"整段没结论"。而事件层保留按窗，是因为告警
+    本来就产生在单窗上，那一层的样本不足必须判不了。
+  fail_modes:
+    no_fault: "p95(fault) 未过 fault_valid → 不判处置"
+    not_measured: "事件判据缺数据（未诊断 / 段内 n<20）"
+    undersized: "段内样本不足"
+    aborted: "run 中止、无数据"
+  fail_mode_is_a_conclusion: |
+    "判不了"和"不通过"是两件事。报告必须分列，不许合并成一个 FAIL 数。
+    v1 就是把"没法判"混进了 FAIL（arrival 5 组的空 incidents 表）。
+
+# ============================================================================
+# §4 三类动作（沿用 v1，一处收紧）
+# ============================================================================
+
+actions:
+  cause_map:
+    concurrency_limit_drop: restore_config
+    arrival_surge: resize_capacity
+    input_length_shift: isolate_long
+    batch_tail_effect: null
+  restore_config:
+    class: a-conc
+    base_slots: 15
+    fault: "max_num_seqs 15→8 @21 s"
+    action: "调回 15 @51 s"
+    undo: "调回 8 @81 s"
+    unchanged: true
+  resize_capacity:
+    class: a-arrival
+    base_slots: 10
+    fault: "到达率 1.7 → 3.5 rps @21 s"
+    action: "max_num_seqs 10→15 @51 s"
+    undo: "10 @81 s"
+    base_rate_rps: 1.7              # v1 只写"pilot 定"，v2 把它写死成预注册值
+    fault_rate_rps: 3.5
+    why_base_1p7: |
+      v1 的 10 槽基座在 2.67 rps 下 w0 P95 已 638 ms（门槛 300），a-arrival-s101 因此作废
+      （fault 5528 → after 12416，越处置越糟）。1.7 rps 下 w0 = 221.8/216.4，三条 pilot 门槛成立。
+      **教训（写进报告）**：动作的"有效性"依赖基座是否留了余量，动作与负载必须一起设计。
+    why_3p5_not_3p2: |
+      两档 pilot 都跑过（3.5 = p17、3.2 = p32），在 v2 判据下**两档都成立**。
+      取 3.5 因为故障段倍数更大（3.40× vs 2.26×），判据余量更足；
+      3.2 档的更差表现只出现在 v1 的比值判据里（36.8% > 29.8%），那是分母的锅，不是负载的锅。
+      选择发生在**新数据之前**，属 pilot 定档（v1 也这么做的），不是看结果挑点。
+    incompatible_with: "f-arrival / c-burst（基座 10 vs 15，报告不许并表）"
+  isolate_long:
+    class: a-len
+    base_slots: 15
+    fault: "prompt_mix short→mixed @21 s（long_ratio 0.5）"
+    action: "长请求转独立队列 + 独立组批 @51 s"
+    undo: "并回单队列 @81 s"
+    blocked_until: |
+      **v2 阶段不跑 a-len 正式组。** 动作的实现形态正在改（见 §6）：
+      `_collect` 在等槽时占住整个循环，一侧等槽饿死另一侧（S6 报告 §5.4）。
+      修复 + `s2_verify_batcher` 新用例 + 边界校验全过之后才允许跑正式数据。
+      在此之前，a-len 的任何数字都只能当 pilot，且**负结果也不许被读成通过**。
+
+action_params:
+  isolate_long:
+    long_max_num_seqs: 4            # v1 区间 [2,4]，p3/p4 都用 4
+  resize_capacity:
+    to_max_num_seqs: 15
+  restore_config:
+    to_max_num_seqs: 15
+
+# ============================================================================
+# §5 账本语义（沿用 v1 / D-38，加一条：判据版本必须进账本）
+# ============================================================================
+
+ledger:
+  rows_per_action: 5
+  unchanged_from_v1: true
+  spec_version_in_row: |
+    每条 `observed` 行必须在 `result` 里写 `spec_version`（1 或 2）与判据明细。
+    理由：v1 行和 v2 行混在同一张表里，不写版本就事后分不清"这条是按哪版判的"。
+    这是"只追加账本"能保持可解释的前提。
+
+# ============================================================================
+# §6 与 isolate_long 修复的耦合（拍板 ②）
+# ============================================================================
+
+isolate_long_fix:
+  chosen: truncate_on_slot_wait         # 拍板：(a)，不是槽位分区
+  what: |
+    `_collect` 里 `while free_slots() < need: await _slot_free.wait()` 改成
+    "空槽不足时按当前空槽数截断本批，余下按 FIFO 退回 pending 队首"；
+    只有空槽为 0 才继续等。这样主循环每轮都会回到 `_pick_source`，另一侧不再被饿死。
+  why_not_partition: |
+    槽位分区已经被部分做过：a-len-p4 把长批限到 4 个槽（等价于软性分区），
+    结果是短排队 1919→1801（几乎没动）、长排队 3337→6457（明显恶化）。
+    在阻塞还在的前提下做分区，等于重跑 a-len-p4。**分区是加固，不是前提。**
+  must_pass_before_formal:
+    - "s2_verify_batcher 新用例：一侧等槽时另一侧仍能发车"
+    - "s2_check_boundary 边界校验 PASS（G2 性质不许破）"
+    - "同 run 内相邻窗抖动（v1 门槛 15% 的来源）实测出来，补上 ADR 0007 §7.1 的缺口"
+
+# ============================================================================
+# §7 已知限制（先声明，不许事后当借口）
+# ============================================================================
+
+known_limits:
+  - "v2 的三条阈值是在**看过这 4 组之后**写的，4 个点不构成独立验证；真正的检验是 S7 holdout。"
+  - "可复现性只有 conc 一类有真正的两 seed 证据（101/103，after 相对差 2.0%）；arrival 只有两档 pilot，len 无数据。"
+  - "a-conc 的第二 seed 是 103 不是预注册的 102（s102 死于实现缺陷、零数据），偏离已记录。"
+  - "事件判据依赖 15 s 窗口粒度：撤销在 81 s，w5 的事件要等窗口关闭才产生（ADR 0007 §7.3 同一条）。"
+  - "error_rate 维度仍缺（S5 的 15 组零失败），'处置避免了丢弃'无法证明。"
+  - "v2 不修时段、不修动作集合、不修账本语义；那些归 S7 以及 ADR 0008。"
+  - "`a-arrival-s101` 是作废 run（基座错），它的 after=12415.7 会出现在任何'按 run 列全部数字'的表里，必须标作废。"

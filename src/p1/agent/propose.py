@@ -38,20 +38,42 @@ class ProposalRefused(RuntimeError):
     """
 
 
-def load_spec(path: Any = None) -> dict[str, Any]:
-    """读 `conf/s6.yaml`。只认 preregistered 的文件（B.10）。"""
+S6_SPECS = {1: "conf/s6.yaml", 2: "conf/s6_v2.yaml"}
+
+
+def load_spec(path: Any = None, version: int | None = None) -> dict[str, Any]:
+    """读 S6 预注册判据。只认 preregistered 的文件（B.10）。
+
+    `version` 是**判据版本**，不是"最新版"：
+      - 1（默认）→ `conf/s6.yaml`      —— 历史数据只能按它判，行为一字不动；
+      - 2        → `conf/s6_v2.yaml`   —— 只对新数据生效（`applies_to: new_runs_only`）。
+
+    默认仍是 1 是有意的：账本里已有的 `observed` 行是按 v1 判的，
+    改默认值会让"重放一条旧动作"得到一个不同的结论，而账本只追加、不解释历史。
+    要按 v2 判必须显式要，并且 v2 的结论会带着 `spec_version=2` 写进账本。
+    """
     import yaml  # noqa: PLC0415
 
     from pathlib import Path  # noqa: PLC0415
 
     from p1.observe import db as obsdb  # noqa: PLC0415
 
-    p = Path(path) if path is not None else obsdb.REPO_ROOT / "conf/s6.yaml"
+    if path is not None:
+        p = Path(path)
+    else:
+        v = 1 if version is None else int(version)
+        if v not in S6_SPECS:
+            raise ValueError(f"未知的 S6 判据版本 {v}，只有 {sorted(S6_SPECS)}")
+        p = obsdb.REPO_ROOT / S6_SPECS[v]
     raw = yaml.safe_load(p.read_text(encoding="utf-8"))
     if not raw.get("preregistered"):
         raise ValueError(f"{p} 未标 preregistered: true，不许当判据来源（B.10）")
     if not (raw.get("actions") or {}).get("cause_map"):
         raise ValueError(f"{p} 缺 actions.cause_map：动作与根因的对应关系必须预注册")
+    # 判据版本的自我声明必须和文件名对得上，否则"按哪版判的"会变成口头约定
+    declared = raw.get("version")
+    if path is None and declared is not None and int(declared) != int(version or 1):
+        raise ValueError(f"{p.name} 声明 version={declared}，与请求的版本不一致")
     return raw
 
 

@@ -167,14 +167,25 @@ def segment_p95(store: Any, run_id: str, windows: list[int]) -> tuple[float | No
     return p95_of(series, wins, windows)
 
 
-def observe(store: Any, action_id: str, run_id: str, *, actor: str = "agent:s6") -> dict:
+def observe(store: Any, action_id: str, run_id: str, *, actor: str = "agent:s6",
+            spec_version: int = 1) -> dict:
     """观察窗闭合：算该动作的观察段 p95，与故障段对比，追加 observed 行。
 
     **观察段取决于这是正向动作还是撤销**：
     - 正向处置（apply）看 `after` 段（w3-w4），判据是"p95 是否明显低于故障段"；
     - 撤销（undo）看 `undo` 段（w5-w6），判据是"是否回到故障段水平"。
     用错段会把"撤销后的故障态"当成"处置后的好转"来读，数字全反。
+
+    `spec_version` 默认 1（`conf/s6.yaml`，历史口径），**默认值不许改**：
+    账本里已有的 observed 行是按 v1 判的，改默认会让"重放一条旧动作"得到不同结论。
+    传 2 走 `_observe_v2()`，判据来自 `conf/s6_v2.yaml`，并把 `spec_version` 写进账本。
     """
+    if int(spec_version) >= 2:
+        from p1.agent import propose  # noqa: PLC0415
+
+        return _observe_v2(store, action_id, run_id, actor=actor,
+                           spec=propose.load_spec(version=2))
+
     spec = _load_s6()
     seg = spec["timeline"]["segments"]
     prop = _proposal_of(store, action_id)
@@ -216,6 +227,14 @@ def observe(store: Any, action_id: str, run_id: str, *, actor: str = "agent:s6")
         result["effect_met"] = (None if delta_pct is None
                                 else -delta_pct >= float(
                                     spec["judgement"]["effect"]["effect_min_pct"]))
+    _write_observed(store, action_id, result, actor)
+    return result
+
+
+def _write_observed(store: Any, action_id: str, result: dict[str, Any],
+                    actor: str) -> None:
+    """把 observed 行写进账本。v1/v2 共用这一段 —— 两版只差"算什么"，
+    不差"怎么记"，所以落账逻辑必须只有一处。"""
     cur = store.current_action_state(action_id)
     store.append_action(action_row(
         action_id=action_id, seq=int(cur["seq"]) + 1, ts_ns=int(cur["observe_start_ns"])
@@ -227,6 +246,75 @@ def observe(store: Any, action_id: str, run_id: str, *, actor: str = "agent:s6")
         observe_end_ns=int(cur["observe_start_ns"])
         + int(float(cur["observe_window_s"]) * timing.NS_PER_S),
         result=result).params())
+
+
+def _observe_v2(store: Any, action_id: str, run_id: str, *,
+                actor: str, spec: dict[str, Any]) -> dict:
+    """v2 观察窗闭合：锚是 baseline，不是 fault（`conf/s6_v2.yaml::judgement`）。
+
+    与 v1 的差别只有三处，其余（段定义、落账、闸门）完全一样：
+      1. 效果 = "回到基线 ±10%" **且** 处置段 0 事件（v1 是"相对故障段降 ≥15%"）；
+      2. 撤销 = "≥1.5× 基线" **且** 撤销段**重现**事件（v1 是"相对故障段回归 ≤25%"
+         且"不再新发事件"——后半条与 D-37 自相矛盾，已删）；
+      3. 多一个 `not_measured`：事件数据缺失时记"判不了"，不记 FAIL。
+
+    事件数读的是**库里**的 incidents，不读内存。该 run 从没跑过 `s4_diagnose` 时
+    `incident_counts` 返回 None，判定自动落 `not_measured`——空表不等于"没告警"。
+    """
+    from p1.agent import judge  # noqa: PLC0415
+
+    seg = spec["timeline"]["segments"]
+    prop = _proposal_of(store, action_id)
+    params = prop.get("params") or {}
+    is_undo = bool(params.get("undo_of"))
+    watch_key = watch_segment(params)
+    st = store.current_action_state(action_id)
+    if st is None or str(st["status"]) != "executed":
+        raise RuntimeError(f"{action_id}: 只有 executed 的动作能闭合观察窗"
+                           f"（当前 {(str(st['status']) if st else '???')}）")
+
+    series, wins = series_from_db(store, run_id)
+    p95 = {k: p95_of(series, wins, list(v)) for k, v in seg.items()}
+    inc = judge.incident_counts(store, run_id, spec, wins)
+
+    min_n = int(spec["prerequisites"]["min_samples"])
+    used = ["baseline", "fault", "after"] + (["undo"] if is_undo else [])
+    n = {k: p95[k][1] for k in p95}
+    undersized = [k for k in used if n[k] < min_n]
+
+    if undersized:
+        res = {"spec_version": 2, "verdict": judge.NOT_MEASURED,
+               "fail_mode": "undersized",
+               "reason": f"段内样本不足 {min_n}：{undersized}（n={ {k: n[k] for k in undersized} }）"}
+    else:
+        res = judge.judge_run(
+            spec,
+            base_p95=p95["baseline"][0], fault_p95=p95["fault"][0],
+            after_p95=p95["after"][0], breach_after=inc["after"]["windows"],
+            undo_p95=p95["undo"][0] if is_undo else None,
+            breach_undo=inc["undo"]["windows"] if is_undo else None)
+
+    result = {
+        "run_id": run_id,
+        "spec_version": 2,
+        "watch_segment": watch_key,
+        "is_undo": is_undo,
+        "p95_ms": {k: (None if v[0] is None else round(float(v[0]), 1))
+                   for k, v in p95.items()},
+        "n": n,
+        "incidents": inc,
+        "segments": {k: list(v) for k, v in seg.items()},
+        "judgement": res,
+        # 与 v1 行的字段对齐：查账的人不该为了一个键名去学两套 schema
+        "p95_baseline_ms": None if p95["baseline"][0] is None else round(p95["baseline"][0], 1),
+        "p95_fault_ms": None if p95["fault"][0] is None else round(p95["fault"][0], 1),
+        "p95_after_ms": None if p95["after"][0] is None else round(p95["after"][0], 1),
+        "effect_met": (res.get("effect") or {}).get("verdict") == judge.PASS,
+        "verdict": res["verdict"],
+        "fail_mode": res.get("fail_mode"),
+        "reason": res.get("reason"),
+    }
+    _write_observed(store, action_id, result, actor)
     return result
 
 
@@ -265,7 +353,7 @@ def watch_segment(params: dict[str, Any]) -> str:
     return "undo" if params.get("undo_of") else "after"
 
 
-def _load_s6() -> dict[str, Any]:
+def _load_s6(version: int = 1) -> dict[str, Any]:
     from p1.agent import propose  # noqa: PLC0415
 
-    return propose.load_spec()
+    return propose.load_spec(version=version)

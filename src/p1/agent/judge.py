@@ -1,0 +1,261 @@
+"""S6 判据 v2 的可执行版本 —— **纯函数**，不碰数据库。
+
+## 为什么单独一个模块，而且必须是纯的
+
+判据决定门禁。把它写死在 `observe()` 里，就变成"只有连上观测库才能验"，
+而判据本身最需要被单测盯住：S6 踩的两个坑都不是异常，是**静默的错**——
+
+  · 用错了段（撤销去看 after 段），数字方向全反；
+  · 比错了分母（拿 fault 当分母），四组里两组"越线"，而它们在事件层面全部成立。
+
+这两类错都不会抛异常，只会给出一个看起来很像结论的结论。所以：
+
+    阈值进 → 数字进 → 结论出，中间没有任何 I/O。
+
+## 三个量，一个锚
+
+v2 只用 `baseline` 当锚（`conf/s6_v2.yaml::judgement.anchor`）：
+
+    故障成立：  p95(fault) >= max(350, 1.5 × p95(base))
+    处置有效：  |p95(after) − p95(base)| / p95(base) <= 10%   且   after 段新发事件 == 0
+    撤销成立：  p95(undo) >= 1.5 × p95(base)                  且   undo 段新发事件 >= 1
+
+`fault` 只出现在"故障成不成立"这一条里，**再不当任何分母**。
+
+## "判不了"不是"不通过"
+
+`not_measured` 是第三种结论，必须能被表达出来。v1 把 arrival 五组的空
+incidents 表读成了"判据没成立"，实际上那是"根本没判过"（那五组从没跑过
+`s4_diagnose`）。合并成一个 FAIL 数，就是把自己没测的东西算成系统的错。
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+PASS = "pass"
+FAIL = "fail"
+NOT_MEASURED = "not_measured"
+
+# 判据里出现的第三种结论：没测。它不能坍缩成 fail。
+VERDICTS = (PASS, FAIL, NOT_MEASURED)
+
+
+def _num(x: Any) -> float | None:
+    """把 None / 非数一律变成 None —— 缺数据就走 not_measured，不当 0 用。"""
+    if x is None:
+        return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v
+
+
+def fault_valid(spec: dict[str, Any], base_p95: float | None,
+                fault_p95: float | None) -> dict[str, Any]:
+    """故障是否真的成立。不成立就不判效果——"没坏过"不能写成"治好了"。"""
+    cfg = spec["judgement"]["fault_valid"]
+    abs_floor = float(cfg["abs_floor_ms"])
+    rel_floor = float(cfg["rel_floor"])
+    b, f = _num(base_p95), _num(fault_p95)
+    if b is None or f is None or b <= 0:
+        return {"verdict": NOT_MEASURED, "reason": "基线或故障段无样本",
+                "abs_floor_ms": abs_floor, "rel_floor": rel_floor}
+    thr_rel = rel_floor * b
+    threshold = max(abs_floor, thr_rel)
+    return {
+        "verdict": PASS if f >= threshold else FAIL,
+        "p95_fault_ms": round(f, 1),
+        "p95_base_ms": round(b, 1),
+        "threshold_ms": round(threshold, 1),
+        "governing": "abs_floor" if abs_floor >= thr_rel else "rel_floor",
+        "margin_x": round(f / threshold, 2) if threshold else None,
+        "ratio_to_base": round(f / b, 2),
+    }
+
+
+def effect(spec: dict[str, Any], base_p95: float | None, after_p95: float | None,
+           breach_after: int | None) -> dict[str, Any]:
+    """处置效果：回到基线（±容差）**且**处置段没有越线窗。两条都要。
+
+    单看 P95 会被"故障没发生"骗过（after≈base 恒成立）；
+    单看事件会被"窗口粒度太粗、故障刚好落在边界"骗过。
+
+    `breach_after` 是**越线窗数**（段内有告警行的不同窗口数），不是事件头数 ——
+    这个区别不是措辞问题，是踩出来的：`a-len-p3` 的处置段（w3/w4）实测 2201/1349 ms，
+    明显在越线，但事件头数记 0，因为 S4 的事件合并把相邻窗并进了 w01 那条链。
+    用事件头判"静默"，会把"一直在越线"读成"静默了"。数窗才是数"有没有坏"。
+    """
+    cfg = spec["judgement"]["effect"]
+    tol = float(cfg["tolerance_pct"])
+    b, a = _num(base_p95), _num(after_p95)
+    if b is None or a is None or b <= 0:
+        return {"verdict": NOT_MEASURED, "reason": "基线或处置段无样本"}
+    rel = abs(a - b) / b * 100.0
+    p95_ok = rel <= tol
+    out: dict[str, Any] = {
+        "tolerance_pct": tol,
+        "p95_after_ms": round(a, 1),
+        "p95_base_ms": round(b, 1),
+        "offset_pct": round(rel, 1),
+        "p95_ok": p95_ok,
+    }
+    if breach_after is None:
+        out.update(verdict=NOT_MEASURED, event_ok=None,
+                   reason="处置段的告警数据缺失（该 run 未跑 diagnose）")
+        return out
+    event_ok = int(breach_after) == 0
+    out.update(breach_windows_after=int(breach_after), event_ok=event_ok,
+               verdict=PASS if (p95_ok and event_ok) else FAIL)
+    if not p95_ok:
+        out["reason"] = f"处置段偏离基线 {rel:.1f}% > {tol:.0f}%"
+    elif not event_ok:
+        out["reason"] = f"处置段仍有 {int(breach_after)} 个越线窗（应静默）"
+    return out
+
+
+def undo(spec: dict[str, Any], base_p95: float | None, undo_p95: float | None,
+         breach_undo: int | None) -> dict[str, Any]:
+    """撤销：回到**故障态**（D-37），且告警重现。
+
+    这不是"指标变好"：撤销是放弃这次处置，成功标志是系统回到动手之前的样子。
+    v1 的第二条判据写成"撤销后不再新发 incident"，与 D-37 自相矛盾——
+    撤销=回到故障态，告警本来就该回来。v2 把它反过来：**重现才是成立的证据**。
+
+    `breach_undo` 同样是**越线窗数**（理由见 `effect()`：数窗，不数事件头）。
+    """
+    cfg = spec["judgement"]["undo"]
+    rel_floor = float(cfg["undo_rel_floor"])
+    b, u = _num(base_p95), _num(undo_p95)
+    if b is None or u is None or b <= 0:
+        return {"verdict": NOT_MEASURED, "reason": "基线或撤销段无样本"}
+    threshold = rel_floor * b
+    p95_ok = u >= threshold
+    out: dict[str, Any] = {
+        "undo_rel_floor": rel_floor,
+        "p95_undo_ms": round(u, 1),
+        "p95_base_ms": round(b, 1),
+        "threshold_ms": round(threshold, 1),
+        "ratio_to_base": round(u / b, 2),
+        "p95_ok": p95_ok,
+    }
+    if breach_undo is None:
+        out.update(verdict=NOT_MEASURED, event_ok=None,
+                   reason="撤销段的告警数据缺失（该 run 未跑 diagnose）")
+        return out
+    event_ok = int(breach_undo) >= 1
+    out.update(breach_windows_undo=int(breach_undo), event_ok=event_ok,
+               verdict=PASS if (p95_ok and event_ok) else FAIL)
+    if not p95_ok:
+        out["reason"] = f"撤销段 {u:.1f} ms 未回到 {rel_floor:.1f}× 基线（{threshold:.1f} ms）"
+    elif not event_ok:
+        out["reason"] = "撤销段没有越线窗（撤销应当让故障重现）"
+    return out
+
+
+def reproducibility(spec: dict[str, Any], a: dict[str, Any],
+                    b: dict[str, Any]) -> dict[str, Any]:
+    """两个 seed 的可复现性：各自单独成立，且 after 绝对水平接近。
+
+    `a` / `b` 是两个 run 的 judge_run 结果。**只用 after 的绝对值**——
+    实测 conc 两条 after 相对差 2.0%，而相对 fault 的降幅差 24.9 pp。
+    分母稳，比值才稳；分母不稳，就别用比值。
+    """
+    pct = float(spec["judgement"]["reproducibility"]["after_abs_diff_pct"])
+    va, vb = a.get("verdict"), b.get("verdict")
+    aa = _num((a.get("effect") or {}).get("p95_after_ms"))
+    ab = _num((b.get("effect") or {}).get("p95_after_ms"))
+    out: dict[str, Any] = {"after_abs_diff_pct_max": pct,
+                           "each_pass": {"a": va, "b": vb}}
+    if aa is None or ab is None:
+        out.update(verdict=NOT_MEASURED, reason="有一侧没有 after 段数字")
+        return out
+    mean = (aa + ab) / 2.0
+    diff = abs(aa - ab) / mean * 100.0 if mean else None
+    out.update(p95_after_a_ms=round(aa, 1), p95_after_b_ms=round(ab, 1),
+               diff_pct=None if diff is None else round(diff, 1))
+    both_ok = va == PASS and vb == PASS
+    diff_ok = diff is not None and diff <= pct
+    out["verdict"] = PASS if (both_ok and diff_ok) else FAIL
+    if not both_ok:
+        out["reason"] = f"至少一侧未单独成立（a={va}, b={vb}）"
+    elif not diff_ok:
+        out["reason"] = f"after 绝对差 {diff:.1f}% > {pct:.0f}%"
+    return out
+
+
+def judge_run(spec: dict[str, Any], *, base_p95: float | None,
+              fault_p95: float | None, after_p95: float | None,
+              breach_after: int | None,
+              undo_p95: float | None = None,
+              breach_undo: int | None = None) -> dict[str, Any]:
+    """一个 run 的完整裁决。`undo_*` 只有撤销动作才传。
+
+    裁决顺序有讲究：先证故障成立，再谈效果，最后谈撤销。
+    故障不成立时，效果与撤销一律 `not_measured`（不是 fail）——
+    没坏过的系统谈不上"治好"，也谈不上"撤销后回到坏"。
+    """
+    fv = fault_valid(spec, base_p95, fault_p95)
+    eff = effect(spec, base_p95, after_p95, breach_after)
+    und = (undo(spec, base_p95, undo_p95, breach_undo)
+           if (undo_p95 is not None or breach_undo is not None) else None)
+
+    if fv["verdict"] == NOT_MEASURED:
+        return {"spec_version": 2, "verdict": NOT_MEASURED, "fail_mode": "not_measured",
+                "fault_valid": fv, "effect": eff, "undo": und,
+                "reason": fv.get("reason", "故障判据没数据")}
+    if fv["verdict"] == FAIL:
+        # 故障没成立：处置效果无从谈起，且不许把"没坏过"当"治好了"
+        eff = {**eff, "verdict": NOT_MEASURED, "reason": "故障未成立，不判处置效果"}
+        if und is not None:
+            und = {**und, "verdict": NOT_MEASURED, "reason": "故障未成立，不判撤销"}
+        return {"spec_version": 2, "verdict": NOT_MEASURED, "fail_mode": "no_fault",
+                "fault_valid": fv, "effect": eff, "undo": und,
+                "reason": f"故障段 {fv.get('p95_fault_ms')} ms 未过 "
+                          f"{fv.get('threshold_ms')} ms（倍数 {fv.get('ratio_to_base')}）"}
+
+    verdicts = [eff["verdict"]] + ([und["verdict"]] if und else [])
+    if NOT_MEASURED in verdicts:
+        overall, fail_mode = NOT_MEASURED, "not_measured"
+    elif FAIL in verdicts:
+        overall, fail_mode = FAIL, None
+    else:
+        overall, fail_mode = PASS, None
+    return {"spec_version": 2, "verdict": overall, "fail_mode": fail_mode,
+            "fault_valid": fv, "effect": eff, "undo": und}
+
+
+def incident_counts(store: Any, run_id: str, spec: dict[str, Any],
+                    wins: list[Any]) -> dict[str, dict[str, int | None]]:
+    """按段统计告警：`{段名: {"windows": 越线窗数, "heads": 事件头数}}`。
+
+    **判据用的是 `windows`，不是 `heads`。** 这不是风格问题，是踩出来的：
+    S4 的事件合并会把相邻窗并进同一条 `event_key` 链，于是"处置段一直在越线"
+    可以表现为"处置段事件头数 = 0"（a-len-p3 就是：w3/w4 实测 2201/1349 ms，
+    但两条告警被并进了 w01 的事件）。拿 heads 判"静默"会把一直在坏读成静默。
+    `heads` 仍然返回，因为它对"这是不是一个新事件"是有信息的，只是不能当判据。
+
+    该 run 一条 incidents 都没有 → 全部 None。**"没诊断过"与"诊断了但没告警"
+    是两件事**，不能都读成 0（v1 把 arrival 五组的空表读成了"判据没成立"）。
+
+    为什么必须读库：事件是派生量，只能读**落库的**结果，不可读 dry-run 的内存值。
+    S6 最贵的一课就是"内存里算出来的数会恰好支持你的结论"（报告 §5.1）。
+    """
+    total = store.conn.execute(
+        "SELECT COUNT(*) FROM incidents WHERE run_id=?", (run_id,)).fetchone()[0]
+    if not total:
+        return {k: {"windows": None, "heads": None} for k in spec["timeline"]["segments"]}
+    out: dict[str, dict[str, int | None]] = {}
+    for name, idxs in spec["timeline"]["segments"].items():
+        by = {w.index: w for w in wins}
+        if any(i not in by for i in idxs):
+            out[name] = {"windows": None, "heads": None}
+            continue
+        lo, hi = by[idxs[0]].start_ns, by[idxs[-1]].end_ns
+        ins = ("SELECT COUNT(DISTINCT window_start_ns), "
+               "COUNT(DISTINCT CASE WHEN merged_into IS NULL THEN window_start_ns END) "
+               "FROM incidents WHERE run_id=? AND window_start_ns >= ? AND window_start_ns < ?")
+        w, h = store.conn.execute(ins, (run_id, int(lo), int(hi))).fetchone()
+        out[name] = {"windows": int(w or 0), "heads": int(h or 0)}
+    return out

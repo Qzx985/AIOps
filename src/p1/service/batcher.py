@@ -290,6 +290,22 @@ class BarrierBatcher:
     def free_slots(self) -> int:
         return max(0, self.max_num_seqs - self._inflight_n)
 
+    def _other_side_waiting(self, long_side: bool) -> bool:
+        """**另一侧**是否还有请求在等（只在不隔离时恒为 False）。
+
+        "有活"的口径包含 `_pending`：被装箱/截断退回的请求还没进批，它们同样在等，
+        而且往往是最老的。只看 `admit_q.empty()` 会把"退回来的一堆"当成"没人等"，
+        于是又一次占住循环。
+
+        隔离关闭时直接 False —— 这条短路是"对既有 run 零影响"的保证：
+        没有另一侧，就没有可让的槽，行为必须与修复前完全一致。
+        """
+        if not self.isolate_long_on:
+            return False
+        if long_side:
+            return bool(self._pending) or not self.admit_q.empty()
+        return bool(self._pending_long) or not self.admit_q_long.empty()
+
     async def _collect(self, q: asyncio.Queue | None = None,
                        pending: deque | None = None,
                        long_side: bool = False) -> list[Any]:
@@ -340,10 +356,42 @@ class BarrierBatcher:
             return []
 
         need = len(chosen)          # ← 等实际用到的槽数，不是 target
-        while self.free_slots() < need:
+        free = self.free_slots()
+        if free >= need:
+            return chosen
+
+        # ---------------------------------------------------------------- 等槽
+        # 这里是 S6 那条结论的落点：`await self._slot_free.wait()` 会**占住整个主循环**，
+        # 单循环设计下，一侧等槽期间另一侧根本不会被 `_pick_source` 选中 —— 饿死。
+        # a-len-p3 实测：隔离把短 prefill 从 393 修到 255（生效），却把短排队从 445
+        # 推到 1919（反噬），根因就是这个循环。
+        #
+        # 修法（拍板：等槽时截断本批）：
+        #   空槽 > 0 且**另一侧有活** → 按当前空槽数截断发车，余下按 FIFO 退回 pending；
+        #   否则 → 原样等（与修复前逐位相同）。
+        #
+        # 为什么"另一侧有活"这个条件是必须的，不是偷懒：
+        # 无条件截断等于把 batch_target 废掉 —— 空槽 1 个就发 1 条，`batch_target=8`
+        # 的"等够 8 个空槽"永远走不到，批大小退回 S2 的 1.03。而 batch_target 是
+        # ADR 0004 D-18 预注册的容量/延迟权衡，不能在修饿死的时候顺手拆掉。
+        # 隔离关闭时没有"另一侧"，所以本函数对既有 run 的行为**一字不变**，
+        # G2 的边界证据与 34 份历史 manifest 全部不受影响。
+        while True:
+            if free > 0 and self._other_side_waiting(long_side):
+                keep, back = chosen[:free], chosen[free:]
+                # 退回**队首**且保持原顺序：它们比新到的请求先到，必须继续先试，
+                # 否则被截断的请求会被新流量持续插队（那就是另一种饿死）。
+                pending.extendleft(reversed([(rec, 0) for rec in back]))
+                self._last_pack = {**self._last_pack,
+                                   "truncated_to_free_slots": free,
+                                   "truncated_back_to_pending": len(back),
+                                   "truncated_because": "另一侧有请求在等，不能占住循环"}
+                return keep
             self._slot_free.clear()
             await self._slot_free.wait()
-        return chosen
+            free = self.free_slots()
+            if free >= need:
+                return chosen
 
     async def _collect_free_slot(self, q: asyncio.Queue | None = None,
                                 pending: deque | None = None,
