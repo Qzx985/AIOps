@@ -53,7 +53,8 @@ def main() -> int:
     # ---------------------------------------------------------------- 1 配置
     cfg = inj_mod.load_injection()
     inj, det = cfg["injection"], cfg["detection"]
-    check("slo_v2 已预注册且可解析", cfg["version"] == 2 and bool(inj), f"v{cfg['version']}")
+    check("当前阈值配置已预注册且可解析", int(cfg["version"]) >= 3,
+          f"v{cfg['version']}（v1 有死规则、v2 的 TTFT 阈值口径错，都被新版取代）")
     check("三类故障都已在配置里声明",
           set(inj["classes"]) == set(FAULTS), str(sorted(inj["classes"])))
     check("检测窗口 15 s、非重叠",

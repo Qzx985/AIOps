@@ -115,14 +115,18 @@ def make_rows(run_id: str, *, bad_from_win: int) -> tuple[list, dict]:
 def main() -> int:
     # ---------------------------------------------------------------- 1 阈值来源
     rules, det = dg.load_rules()
-    check("从 conf/slo_v2.yaml 读到 3 条规则", len(rules) == 3,
+    check("从 conf/slo_v3.yaml 读到 3 条规则", len(rules) == 3,
           ", ".join(f"{r.name}{r.comparator}{r.threshold:g}" for r in rules))
     check("检测口径：15 s 非重叠、最少样本 20",
           float(det["window_s"]) == 15 and det["window_mode"] == "non_overlapping"
           and int(det["min_samples_per_window"]) == 20)
-    check("engine 死规则不在 v2 里",
+    check("engine 死规则不在当前版本里",
           all("engine." not in r.metric for r in rules),
           "v1 的 engine.queue_wait_ms.p95>50 已被服务侧规则取代")
+    ttft = next(r for r in rules if r.metric == "short.ttft_ms.p95")
+    check("TTFT 告警阈值 350 与 SLO 250 解耦（窗级 vs 整段口径）",
+          ttft.threshold == 350.0,
+          "v2 的 250 是整段 p95 阈值，用在 15 s 窗上会在故障前误报（4/4 pilot）")
 
     with tempfile.TemporaryDirectory() as td:
         bad = Path(td) / "slo_nopre.yaml"

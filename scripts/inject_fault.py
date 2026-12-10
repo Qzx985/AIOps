@@ -32,8 +32,8 @@ G4 要求"每类可重放"，而 AGENT.md B.12 要求根因/注入时刻/类别�
 | `f-len` | 输入长度 | `workload.phases[1].prompt_mix` → mixed |
 | `f-conc` | 并发上限 | `config_changes[0]`，改组批器 `max_num_seqs`（D-25） |
 
-基座、onset、强度全部从 `conf/slo_v2.yaml::injection` 读，脚本里不写死任何数——
-阈值与强度是预注册物证，改了要出 slo_v3（B.10）。
+基座、onset、强度全部从 `conf/slo_v3.yaml::injection` 读，脚本里不写死任何数——
+阈值与强度是预注册物证，改了要出新版本（B.10）。
 """
 
 from __future__ import annotations
@@ -52,7 +52,7 @@ sys.path.insert(0, str(REPO / "src"))
 
 from p1.loadgen import open as lg  # noqa: E402
 
-SLO_CONFIG = REPO / "conf/slo_v2.yaml"
+SLO_CONFIG = REPO / "conf/slo_v3.yaml"
 RUNS_DIR = REPO / "conf/runs"
 TRUTH_DIR = REPO / "eval/ground_truth"
 
@@ -95,7 +95,7 @@ def schedule_for(inj: dict[str, Any], fault: str,
 
     返回的两块直接进 manifest；不含任何类别名。
 
-    `to_override` **只给 pilot 定档用**：`conf/slo_v2.yaml::injection` 里的 `to`
+    `to_override` **只给 pilot 定档用**：`conf/slo_v3.yaml::injection` 里的 `to`
     是规则推出的起点值，ADR 0005 已写明"故障强度由 pilot 定"。
     正式 run 必须用配置值——否则强度就成了随手写的数字，失去预注册的意义。
     """
@@ -177,7 +177,7 @@ def build_manifest(run_id: str, seed: int, fault: str, sched: dict[str, Any],
         f" / batch_target=8 / max_wait=50。\n"
         f"第 {sched['onset_s']:g} s 起负载或配置发生变化（见 phases / config_changes），"
         f"变更性质不在本文件里记录（AGENT.md B.12）。\n"
-        f"阈值与检测口径：conf/slo_v2.yaml。run 只有 90 s，稳态窗扣掉 discard "
+        f"阈值与检测口径：conf/slo_v3.yaml。run 只有 90 s，稳态窗扣掉 discard "
         f"{inj['discard_start_s']:g} s 后剩约 {float(inj['duration_s']) - float(inj['discard_start_s']):g} s。\n"
         f"统计口径：长短分列；P95 附 n；成功率分母 = 提交数（B.9）。"
     )
@@ -310,7 +310,7 @@ def main(argv: list[str] | None = None) -> int:
                     help="（默认行为）只重建序列并自检，不写任何文件")
     ap.add_argument("--slo-config", default=str(SLO_CONFIG))
     ap.add_argument("--to", default=None,
-                    help="pilot 定档专用：覆盖 conf/slo_v2.yaml 里的 to 值。"
+                    help="pilot 定档专用：覆盖 conf/slo_v3.yaml 里的 to 值。"
                          "正式 run 不许用它（强度必须来自预注册配置）")
     args = ap.parse_args(argv)
 
@@ -331,7 +331,7 @@ def main(argv: list[str] | None = None) -> int:
     if sched["to_overridden"] and not pilot:
         raise SystemExit(
             f"--to 只给 pilot 用；run_id={run_id} 不是 pilot（应以 s4-pilot- 开头）。"
-            f"正式 run 的强度必须来自 conf/slo_v2.yaml")
+            f"正式 run 的强度必须来自 conf/slo_v3.yaml")
     man_doc = build_manifest(run_id, args.seed, args.fault, sched, inj, pilot=pilot)
     truth = build_truth(run_id, args.seed, args.fault, sched, inj, det)
     assert_no_label_leak(man_doc, args.fault)
@@ -423,7 +423,7 @@ def main(argv: list[str] | None = None) -> int:
     header = (
         f"# {man_path.name} — S4 故障 run（seed={args.seed}）\n"
         f"#\n"
-        f"# 本文件由 scripts/inject_fault.py 生成，参数全部来自 conf/slo_v2.yaml::injection。\n"
+        f"# 本文件由 scripts/inject_fault.py 生成，参数全部来自 conf/slo_v3.yaml::injection。\n"
         f"# 注意：这里只声明\"第 {sched['onset_s']:g} 秒负载/配置变了一次\"，\n"
         f"# 不写这次变更属于哪类故障 —— 那层信息在 eval/ground_truth/（AGENT.md B.12）。\n"
         f"# 预注册：必须在跑之前 commit（make run 拒脏 conf）。\n"

@@ -1,0 +1,189 @@
+"""S4 的 MTTD 与误报率出数（G4 判据）。
+
+**只有本目录下的程序能读 `ground_truth/`**（AGENT.md B.12）。
+`src/p1/diag/` 只产告警，不知道哪次变更是故障；把两边拼起来算 MTTD 是这里的职责。
+
+两个数都要按 ADR 0005 D-26 的双口径报：
+
+    detector_lag    = detected_at_ns - window_end_ns     恒 0（窗口关闭即评估）
+    onset_to_detect = detected_at_ns - fault_onset_ns    真实 MTTD
+
+误报率的分母是**正常窗口**，两类分开报，不合并：
+  - 跨 run 的正常 run（S3 基线三组）—— 反映 run 间方差
+  - 故障 run 自己的故障前段 —— 反映同 run 内的正常波动
+合并成一个数会把 run 间方差藏起来。
+
+跑法：`PYTHONPATH=src ~/.venvs/p1/bin/python eval/s4_mttd.py`
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO / "src"))
+
+from p1.diag import rules as dg  # noqa: E402
+from p1.observe import db as obsdb  # noqa: E402
+
+TRUTH_DIR = REPO / "eval/ground_truth"
+
+# 正常 run：跨 run 基线（conf/slo_v3.yaml::fp_baseline.runs_from_s3）
+NORMAL_RUNS = ["m-short-fcfs-r2-s101", "m-short-fcfs-r3-s101", "m-short-budget-r3-s101"]
+
+
+def load_truth(run_id: str) -> dict[str, Any] | None:
+    p = TRUTH_DIR / f"{run_id}.json"
+    if not p.exists():
+        return None
+    return json.loads(p.read_text(encoding="utf-8"))
+
+
+def fault_runs(store: obsdb.ObsDB) -> list[str]:
+    """有 ground truth 的 run = 故障 run。名字不参与判断（run_id 前缀是残余泄漏）。"""
+    out = []
+    for p in sorted(TRUTH_DIR.glob("*.json")):
+        if store.run_status(p.stem) == "finished":
+            out.append(p.stem)
+    return out
+
+
+def false_positive_table(store: obsdb.ObsDB, rules, det) -> dict[str, Any]:
+    """正常窗口上的越线统计。用 evaluate_run 的窗报表（它把每个窗的每个判据都算了）。"""
+    rows = []
+    for rid in NORMAL_RUNS:
+        reports, _ = dg.evaluate_run(store, rid, rules, det)
+        full = [r for r in reports if not r.window.partial]
+        for rep in full:
+            rows.append({"run": rid, "window": rep.window.index,
+                         "source": "normal_run",
+                         "metrics": {k: v["value"] for k, v in rep.metrics.items()}})
+    # 故障 run 的故障前窗
+    for rid in fault_runs(store):
+        truth = load_truth(rid)
+        if truth is None:
+            continue
+        onset_s = float(truth["fault_onset_s"])
+        t0 = store.conn.execute(
+            "SELECT load_t0_ns FROM runs WHERE run_id=?", (rid,)).fetchone()[0]
+        if t0 is None:
+            continue
+        onset_ns = int(t0) + int(onset_s * 1e9)
+        reports, _ = dg.evaluate_run(store, rid, rules, det)
+        for rep in reports:
+            if rep.window.partial or rep.window.end_ns > onset_ns:
+                continue
+            rows.append({"run": rid, "window": rep.window.index,
+                         "source": "pre_fault",
+                         "metrics": {k: v["value"] for k, v in rep.metrics.items()}})
+
+    summary = {}
+    for src in ("normal_run", "pre_fault"):
+        sub = [r for r in rows if r["source"] == src]
+        for rule in rules:
+            vals = [r["metrics"][rule.name] for r in sub
+                    if r["metrics"].get(rule.name) is not None]
+            bad = [v for v in vals if rule.breached(v)]
+            key = f"{src}|{rule.name}"
+            summary[key] = {
+                "windows": len(vals), "breaches": len(bad),
+                "rate_pct": round(100 * len(bad) / len(vals), 1) if vals else None,
+                "max_value": round(max(vals), 1) if vals else None,
+                "threshold": rule.threshold,
+            }
+    return {"rows": rows, "summary": summary}
+
+
+def mttd_table(store: obsdb.ObsDB, rules) -> list[dict[str, Any]]:
+    """每个故障 run × 每条规则：首个事件相对 fault_onset 的延迟。
+
+    「首个事件」= `merged_into IS NULL` 里 `window_start_ns` 最小的那条。
+    被合并的行不能参与：它们指向同一个事件，重复计数会把 MTTD 算小。
+    """
+    out = []
+    for rid in fault_runs(store):
+        truth = load_truth(rid)
+        if truth is None:
+            continue
+        t0 = store.conn.execute(
+            "SELECT load_t0_ns FROM runs WHERE run_id=?", (rid,)).fetchone()[0]
+        if t0 is None:
+            continue
+        onset_ns = int(t0) + int(float(truth["fault_onset_s"]) * 1e9)
+        for rule in rules:
+            row = store.conn.execute(
+                """SELECT incident_id, window_end_ns, detected_at_ns, observed_value, threshold
+                     FROM incidents
+                    WHERE run_id=? AND rule_name=? AND merged_into IS NULL
+                    ORDER BY window_start_ns LIMIT 1""",
+                (rid, rule.name)).fetchone()
+            base = {"run": rid, "class": truth.get("fault_class"),
+                    "rule": rule.name, "onset_ns": onset_ns}
+            if row is None:
+                out.append({**base, "detected": None,
+                            "onset_to_detect_s": None, "detector_lag_s": None})
+                continue
+            out.append({
+                **base, "detected": row["incident_id"],
+                "observed": round(row["observed_value"], 1),
+                "threshold": row["threshold"],
+                "onset_to_detect_s": round((row["detected_at_ns"] - onset_ns) / 1e9, 2),
+                "detector_lag_s": round((row["detected_at_ns"] - row["window_end_ns"]) / 1e9, 2),
+            })
+    return out
+
+
+def main() -> int:
+    rules, det = dg.load_rules()
+    store = obsdb.ObsDB(obsdb.DEFAULT_DB_PATH)
+    try:
+        fp = false_positive_table(store, rules, det)
+        print(f"规则：{len(rules)} 条（阈值源 conf/slo_v3.yaml）\n")
+
+        print("== 误报率（分母 = 正常整窗；残窗不计）==")
+        print(f"{'来源':<12s} {'规则':<32s} {'窗':>3s} {'越线':>4s} {'误报率':>7s} "
+              f"{'最大值':>8s} {'阈值':>7s}")
+        for key, s in fp["summary"].items():
+            src, rule = key.split("|")
+            name = {"normal_run": "跨 run 正常", "pre_fault": "故障前段"}[src]
+            print(f"{name:<12s} {rule:<32s} {s['windows']:>3d} {s['breaches']:>4d} "
+                  f"{(s['rate_pct'] if s['rate_pct'] is not None else -1):>6.1f}% "
+                  f"{(s['max_value'] if s['max_value'] is not None else -1):>8.1f} "
+                  f"{s['threshold']:>7.1f}")
+
+        print("\n== MTTD（按规则；onset_to_detect 才是真实 MTTD）==")
+        print(f"{'run':<28s} {'规则':<32s} {'obs':>9s} {'onset→detect':>13s} {'det_lag':>8s}")
+        rows = mttd_table(store, rules)
+        for r in rows:
+            o = "-" if r["onset_to_detect_s"] is None else f"{r['onset_to_detect_s']:.2f}s"
+            d = "-" if r["detector_lag_s"] is None else f"{r['detector_lag_s']:.2f}s"
+            v = "-" if r.get("observed") is None else f"{r['observed']:.1f}"
+            print(f"{r['run']:<28s} {r['rule']:<32s} {v:>9s} {o:>13s} {d:>8s}")
+
+        # 汇总：每类每规则的 MTTD 散点
+        print("\n== 按故障类汇总（n 很小，只报散点，不报区间）==")
+        by: dict[tuple[str, str], list[float]] = {}
+        for r in rows:
+            if r["onset_to_detect_s"] is None:
+                continue
+            by.setdefault((r["class"], r["rule"]), []).append(r["onset_to_detect_s"])
+        for (cls, rule), vals in sorted(by.items()):
+            vals.sort()
+            print(f"  {cls:<10s} {rule:<32s} n={len(vals)} "
+                  f"min/med/max = {vals[0]:.1f} / {vals[len(vals)//2]:.1f} / {vals[-1]:.1f} s")
+
+        undetected = [r for r in rows if r["onset_to_detect_s"] is None]
+        if undetected:
+            print("\n未检出（该规则在这个 run 上一条告警都没产）：")
+            for r in undetected:
+                print(f"  {r['run']} × {r['rule']}")
+        return 0
+    finally:
+        store.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

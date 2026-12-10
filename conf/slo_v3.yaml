@@ -1,0 +1,184 @@
+# conf/slo_v3.yaml — S4 阈值与故障强度的 pilot 定档（预注册，AGENT.md B.10）
+#
+# 规则：本文件必须在**跑任何 f-*-s{101,102,103} 正式数据之前** commit。
+# 之后只允许新增版本（slo_v4.yaml），不许原地修改。
+#
+# v2 → v3 改了两处，都是 pilot 逼出来的，不是看了结果去凑结论：
+#   1. short.ttft p95 的阈值 250 → 350：v2 把**整段 run** 的 p95 阈值（250 ms，
+#      S0 用 3.5 rps 整段 201.9×1.2 定的）直接拿去判 **15 s 窗**的 p95。
+#      两者不是同一个统计量：整段 n≈210 时 p95 是第 11 大值，窗内 n≈40 时
+#      p95 是第 2 大值，方差差一个量级。这是 v2 的口径错误，pilot 把它暴露了。
+#   2. f-arrival 的 to 4.0 → 6.0：short 负载的容量远高于 mixed 的 2.97，
+#      4.0 rps 根本没越过它，故障段与故障前分不开（详见 §证据）。
+
+version: 3
+created_at: "2026-12-10"
+preregistered: true
+supersedes: conf/slo_v2.yaml
+
+provenance:
+  # 依据来自 pilot（exploratory，不构成实验数据）+ S3 已完成 run。
+  # 这与 S0 用标定数据定 slo v1 是同一性质：定阈值的输入可以来自探索性运行，
+  # 但**评估数据必须产生在阈值冻结之后**。
+  thresholds_from:
+    - "artifacts/obs/p1.db 的 3 组 S3 误报基线（18 个整窗）"
+    - "s4-pilot-f-arrival-s101（4 个 pre/跨/后窗）"
+    - "s4-pilot-f-arrival6-s101"
+    - "s4-pilot-f-len-s101"
+    - "s4-pilot-f-conc-s101"
+  formal_runs_must_come_after: "本文件 commit"
+
+slo:
+  short_p95_ttft_ms: 250      # SLO 目标不变。它是"整段 run 的 p95"口径
+  availability: 0.995
+
+detection:
+  window_s: 15
+  window_mode: non_overlapping
+  window_origin: steady_window_start
+  min_samples_per_window: 20
+  partial_window: 不评，也不进误报分母（同 v2）
+
+alerts:
+  - name: short_ttft_p95_breach
+    metric: short.ttft_ms.p95
+    window_s: 15
+    comparator: ">"
+    threshold: 350
+    severity: warn
+    note: |
+      **与 SLO 250 ms 解耦**：SLO 判的是整段 run 的 p95，本规则判的是 15 s 窗的 p95。
+      v2 把两者当成同一个数（都是 250），pilot 证明这是错的。
+
+      证据（窗级 p95，全部是故障前的正常整窗）：
+        S3 三组基线 15 窗：214 238 238 213 209 / 214 216 234 212 212 / 216 215 235 215 213
+        4 个 pilot 的 w0：233 235 235 224
+        4 个 pilot 的 w1：270 268 266 274      ← 全部 > 250，v2 在 4/4 个 run 上提前误报
+      正常窗最大值 274 ms。350 = +28%，约 5.5σ（观测均值 230、sd 22）。
+
+      为什么不取 300（+9.5%）：run 间方差在 S3 §8.3 已量到 57%，窗级再来一次
+      15% 的偏移就顶穿了。取 350 的代价是故障信号余量变小（最弱的故障窗 397 ms，
+      仍高 13%），这个代价写在这里，不藏。
+
+  - name: service_queue_wait_p95_high
+    metric: service.queue_wait_ms.p95
+    window_s: 15
+    comparator: ">"
+    threshold: 200
+    severity: warn
+    note: |
+      **本条是 S4 的主检测器**（S3 报告 §11 的建议），阈值沿用 v2，未改。
+
+      pilot 证据（v2 阈值直接跑出来的结果）：
+        正常：S3 基线 15 窗 93–130；4 个 pilot 的 8 个故障前窗 121–156
+              → 最大值 156，距 200 有 28% 余量，**0 次误报**
+        故障：三个类在第一个含故障的窗就 341 / 405 / 1482 越线
+      比 short.ttft 那条稳得多，原因很直接：它不分长短类（每窗 34–99 条样本），
+      且直接测"排队"，而不是"排队 + prefill + 尾效应"的合成结果。
+
+  - name: error_rate_high
+    metric: requests.error_rate
+    window_s: 15
+    comparator: ">"
+    threshold: 0.01
+    severity: critical
+    note: |
+      分母 = 提交数，rejected / timeout / still_queued 分列（B.9）。
+      4 个 pilot（含 6.0 rps 的深过载档）全部 100% success、零超时 —— 这条一次没响。
+      深过载档也没超时，是因为 1,176 条里最慢的一条仍 < 120 s 超时线。
+      报告要写明"该规则在本轮强度下未被激活"，不许写成"没有问题"。
+
+fp_baseline:
+  # 分母 = 这些 run 的**非重叠整窗**；残窗（末窗不足 13.5 s）一律不计。
+  runs_from_s3:
+    - m-short-fcfs-r2-s101     # short p95 214 238 238 213 209 / 排队 96 130 123 112 93
+    - m-short-fcfs-r3-s101     # short p95 214 216 234 212 212 / 排队 110 121 103 110 117
+    - m-short-budget-r3-s101   # short p95 216 215 235 215 213 / 排队 110 125 122 109 116
+  windows_from_s3: 15
+  # 同 run 内的故障前段：方差性质与跨 run 不同，分开报，不合并成一个误报率
+  pre_fault_windows_from_pilots:
+    - s4-pilot-f-arrival-s101    # w0 224 / 122   w1 274 / 150
+    - s4-pilot-f-arrival6-s101   # w0 233 / 121   w1 270 / 144
+    - s4-pilot-f-len-s101        # w0 235 / 123   w1 268 / 156
+    - s4-pilot-f-conc-s101       # w0 235 / 124   w1 266 / 149
+  windows_from_pilots: 8
+  total_normal_windows: 23
+  observed_max_short_p95_ms: 274
+  observed_max_service_queue_p95_ms: 156
+  observed_breaches_at_350: 0
+  observed_breaches_at_200: 0
+  note: |
+    **残窗里的高值不许混进来**：S3 基线三个残窗的 short p95 分别是 205 / 246 / 250，
+    排队 133 / 168 / 126 —— 都高于对应 run 的整窗极值。若把残窗算进基线，
+    会把"正常"的上界抬到 250，直接吃掉 v2 阈值 250 的全部含义。
+    这也是"残窗不评"必须在跑数据前定好、而不是事后决定的原因。
+
+injection:
+  mode: midrun_switch
+  duration_s: 90
+  discard_start_s: 6
+  fault_onset_s: 45
+
+  base:
+    prompt_mix: short
+    arrival_rate_rps: 2.67
+    policy: fcfs
+    batch_target: 8
+    max_wait_ms: 50
+    reason: "沿用 v2；4 个 pilot 的故障前段实测 short p95 224–235、排队 121–156，与 S3 基线同类"
+
+  classes:
+    f-arrival:
+      var: workload.arrival_rate_rps
+      from: 2.67
+      to: 6.0
+      rule: "必须确定性地越过 short 负载容量，使队列在故障段单调增长"
+      evidence: |
+        4.0 不可用（定档被证伪）：s4-pilot-f-arrival-s101 故障段 short p95
+        只到 266–296，与故障前 w1 的 274 分不开 —— short 负载容量高于 4.0，
+        这条故障等于没注入。
+        6.0 可用：s4-pilot-f-arrival6-s101 故障段 1760 / 5780 / 15549 ms，
+        排队 1482 / 5358 / 15127 ms，与正常档（≤274 / ≤168）相差一个量级。
+      代价: |
+        强度偏"确定过载"而非"临界"。队列在整个故障段单调增长，因此
+        首窗即报、三类 MTTD 可能都等于"第一个含故障的窗"（约 6 s）。
+        这是为了 G4 的"能检出"优先于"分辨率好看"，报告要如实写。
+
+    f-len:
+      var: workload.prompt_mix
+      from: short
+      to: mixed
+      rule: "沿用 v2：长请求占比取 S3 mixed 档既有比例（50%）"
+      evidence: |
+        s4-pilot-f-len-s101：故障段 short p95 489 / 2264 / 2818，
+        排队 405 / 1700 / 2162；故障前 w1 只有 268 / 156。分离清楚，不改。
+
+    f-conc:
+      var: 服务侧并发上限（batcher.max_num_seqs）
+      from: 15
+      to: 8
+      rule: "沿用 v2：有效并发降到基座约一半"
+      evidence: |
+        s4-pilot-f-conc-s101：故障段 short p95 422 / 1235 / 397，
+        排队 341 / 1068 / 315；故障前 w1 266 / 149。
+      caveat: |
+        **已知退化**：to=8 恰好等于 batch_target=8，热降后组批器要等全部 8 个槽
+        空才发车，等价于"锁步串行批"（batcher.set_max_num_seqs 返回
+        degraded_to_serial=true，运行日志也打了标记）。所以它比"普通地把并发
+        砍一半"更强，机制上是"并发上限 + 攒批目标同时咬住"。
+        报告必须这样描述，不许写成"引擎 max_num_seqs 降到 8"或"并发减半"。
+        保留 8 而不改成 10：10 会失去"降一半"的规则依据，而 8 的机制可以被
+        完整解释、且单因子（负载序列不变）。
+
+mttd:
+  detector_lag:
+    formula: "detected_at_ns - window_end_ns"
+    meaning: "恒为 0（窗口关闭即评估），衡量实现不是系统"
+  onset_to_detect:
+    formula: "detected_at_ns - fault_onset_ns"
+    onset_source: "eval/ground_truth/<run_id>.json"
+    reporting: "按规则 × 故障类 × seed 报 min/median/max，n=3；不报置信区间"
+
+ablation:
+  p95_match_tolerance_pct: 10
+  p95_metric: short.ttft_ms.p95

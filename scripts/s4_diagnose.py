@@ -29,7 +29,7 @@ sys.path.insert(0, str(REPO / "src"))
 from p1.diag import rules as dg  # noqa: E402
 from p1.observe import db as obsdb  # noqa: E402
 
-# 误报基线（conf/slo_v2.yaml::fp_baseline）。写死在这里是有意的：
+# 误报基线（conf/slo_v3.yaml::fp_baseline）。写死在这里是有意的：
 # 它是预注册的选择，不是运行时从库里"挑出来的正常 run"。
 BASELINE_RUNS = [
     "m-short-fcfs-r2-s101",
@@ -98,7 +98,7 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
         rules, det = dg.load_rules(args.slo_config or None)
-        print(f"规则来源 {args.slo_config or 'conf/slo_v2.yaml'}：{len(rules)} 条；"
+        print(f"规则来源 {args.slo_config or 'conf/slo_v3.yaml'}：{len(rules)} 条；"
               f"窗口 {det.get('window_s')}s / {det.get('window_mode')} / "
               f"最少样本 {det.get('min_samples_per_window')}")
         for r in rules:

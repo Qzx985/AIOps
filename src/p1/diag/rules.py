@@ -6,7 +6,7 @@
     → 同一规则的连续窗口合并成一个事件 → 每条 incident 带能 join 回 `requests` 的 request_id。
 
 不做：
-  - 不定阈值。阈值只从 `conf/slo_v2.yaml::alerts` 读（B.10 预注册，看过数据不许改）。
+  - 不定阈值。阈值只从 `conf/slo_v3.yaml::alerts` 读（B.10 预注册，看过数据不许改）。
   - 不算指标。派生量一律走 `p1.metrics.timing`（B.8，公式只有一处）。
   - 不读根因。本文件不知道也不许知道某次变更是不是故障（B.12）；
     它只看得见 `requests` 表里发生了什么，以及 `config_changes` 这种真实运维也看得见的东西。
@@ -18,7 +18,7 @@
    末窗通常是残窗（90 s 的 run 扣掉 discard 后剩 84 s → 5 个整窗 + 1 个 9 s 残窗），
    它的样本按比例就少、p95 方差与整窗不同，**不评、也不进误报率分母**。
    这不是挑数据：残窗里到底有没有故障，代码同样不知道；排除规则在跑数据前就写在
-   `conf/slo_v2.yaml::detection` 里（15 s / non_overlapping / 窗内样本 < 20 判"判不了"）。
+   `conf/slo_v3.yaml::detection` 里（15 s / non_overlapping / 窗内样本 < 20 判"判不了"）。
 
 **2) 窗口归属看 `planned_ns`，不看 `arrived_ns`。**
    窗口是"负载计划"的属性（PLAN §7 v2 同一条理由）。用实际到达会让 client_lag 的
@@ -86,16 +86,19 @@ def _compare(value: float, op: str, thr: float) -> bool:
 def load_rules(path: Any = None) -> tuple[list[Rule], dict[str, Any]]:
     """从 conf/slo_v*.yaml 读规则与检测口径。
 
-    只认 `preregistered: true` 的文件。**默认读 v2**：v1 的三条里有一条是死规则
-    （引擎侧 queue_wait 实测 p95 ≤1.5 ms，阈值 50 ms），照 v1 跑会一条告警都产不出来，
-    然后被误当成"代码写错了"（交接单 §5 第 1 条）。
+    只认 `preregistered: true` 的文件。**默认读当前版本 v3**：
+    - v1 有一条是死规则（引擎侧 queue_wait 实测 p95 ≤1.5 ms，阈值 50 ms），
+      照 v1 跑会一条告警都产不出来，然后被误当成"代码写错了"（交接单 §5 第 1 条）；
+    - v2 的 short.ttft 阈值 250 ms 是拿**整段 run** 的 p95 定标，却被用在 **15 s 窗**上，
+      口径不对，pilot 里 4/4 个 run 都在故障前误报（slo_v3.yaml 的 alerts[0].note）。
+    v1/v2 都保留作历史物证，不删、不改。
     """
     import yaml  # noqa: PLC0415
 
     from pathlib import Path
 
     if path is None:
-        path = obsdb.REPO_ROOT / "conf/slo_v2.yaml"
+        path = obsdb.REPO_ROOT / "conf/slo_v3.yaml"
     p = Path(path)
     raw = yaml.safe_load(p.read_text(encoding="utf-8"))
     if not raw.get("preregistered"):
@@ -202,7 +205,7 @@ def _values_for(metric: str, samples: Sequence[Sample]) -> list[tuple[str, float
         # 误差率不是"每条一个值"，是窗内的一个比例。用 0/1 标记参与，便于复用同一条路径。
         submitted = [s for s in samples if s.submitted]
         return [(s.request_id, 0.0 if s.status == "success" else 1.0) for s in submitted]
-    raise ValueError(f"未知 metric {metric!r}（只支持 slo_v2.yaml 里那三个）")
+    raise ValueError(f"未知 metric {metric!r}（只支持 slo_v3.yaml 里那三个）")
 
 
 def window_metric(metric: str, samples: Sequence[Sample]) -> tuple[float | None, int]:
@@ -325,7 +328,7 @@ def _make_incident(run_id: str, w: Window, rule: Rule, *, value: float, n: int,
         "affected_values": [round(v, 3) for _, v in shown],
         "n_affected": len(hit),
         "truncated": truncated,
-        "threshold_source": "conf/slo_v2.yaml#alerts",
+        "threshold_source": "conf/slo_v3.yaml#alerts",
         # 检测形态：窗口关闭即评估，不是流式。detector_lag 恒为 0，没有信息量。
         "detector": "window_close",
         "rule_note": rule.note[:400],
