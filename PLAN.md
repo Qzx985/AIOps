@@ -6,7 +6,7 @@
 > S2 的详细交接单 `docs/handoff/S2-handoff.md` 保留作流程物证（其 §5 的 gather 方案已被证伪，见 S2 报告 §4.1）。
 > **S4 开工看 `docs/handoff/S4-handoff.md`**（S3 交接单 `S3-handoff.md` 同样保留作物证）。
 
-**当前状态**：`S6 判据出数（待裁 G6）` ｜ 最近更新 2026-12-10 ｜ 处置链全通、账本 48 行、一条完整链；可复现性按预注册判据 FAIL；`isolate_long` 与 a-len 未交付
+**当前状态**：`S6 判据出数（G6 建议不通过）` ｜ 最近更新 2026-12-10 ｜ 三类动作全部实现；可复现性 FAIL；`isolate_long` 分流生效但效果为负；a-len 无正式数据
 
 ---
 
@@ -166,7 +166,7 @@
 - [x] 拍板交接单 §5 四件事 → `conf/s6.yaml`（预注册时段/判据/三类动作/账本语义/评估）+ `docs/adr/0007`（D-35~D-39）
 - [x] 指令解析 + 提案生成（含影响面、预期收益、回滚方案）——`instruct.py`/`propose.py`，19 项自检；真实库扫 14 可提案 / 25 拒绝
 - [x] 人工 approve 闸门 ——`gate.require_approved` 做成**开跑前**硬前置：未批准的 action 让 `make run` 直接拒跑（真实路径已验证）
-- [ ] 三类动作：恢复旧配置 ✓（a-conc） / 调容量 ✓（a-arrival pilot 两组）/ **长请求单独排队未实现**
+- [~] 三类动作：恢复旧配置 ✓（a-conc 两组）/ 调容量 ✓（a-arrival pilot 两组）/ 长请求隔离**已实现但效果为负**（a-len-p3：混装批次 16→8，after 反而 +169%）
 - [x] 观察窗统计（处置前后对比）——四段整窗池化；`a-conc-s103` 故障 1171 → 处置 232（−80%）→ 撤销 1213
 - [x] undo 执行与验证 ——`a-conc-s103` 撤销回归 3.5%（容差 25%），且撤销后告警重新出现
 - [x] action ledger ——链完整：proposed→approved→executed→observed→undone
@@ -372,6 +372,7 @@ D:\AIOps\
 | 12-10 | S5 | **合 main + 打 tag `g5`**。`git merge --ff-only s5` → main `b6bffab`（62 文件 / +5,504 行），**tag `g5` 打在 b6bffab 本身**；本行是其后补的纯文档提交，tag 不移动。G5 的判定依据：①首选根因正确率可报（16/18，分母与排除项写在报告 §4.2）；②有真实「证据不足」案例（`f-conc-s102` w4 ×2、`f-len-s102` w0 ×1）。第 5 项「P95 差 ≤ 10%」**没达成，16.3%**，依交接单 §11 与 `conf/s5.yaml::tuning.fail_mode` 如实报，并给出机制（同配置同 seed 两次跑差 52.4%，噪声大于容差），**没有靠补跑到「对上」为止** | **G5 通过** | `g5` | S6：处置与撤销（先写 S6 交接单） |
 | 12-10 | S6 | **交接单 + 四件事拍板 + 预注册（未写业务代码）**。从 `main`(`3c03be4`) 切 `s6`。拍板：①处置放**一个 run 的四段**（`duration_s=111` = 6+7×15，7 个整窗无残窗；段边界钉在窗口边界上）；理由不是省 run，是 S5 量到的 run 间方差 52.4% 会把"前后"埋掉；②「同批请求」转义为**同 run 同 `prompt_class` 的处置前后窗集**——`batch_id` 是原子单位，批内没有前后；③undo 容差 **25%** + 第二判据「撤销后不再新发事件」，且**撤销 = 回到处置前（故障态）**，不是回到正常；④三类动作全做，但 `isolate_long` 最后做且**先给 `engine.add_batch` 加提交锁**（两路并发会让两批混进同一 step，G2 当场失效）。**写预注册时发现一个物理约束**：`resize_capacity` 在基座 15 上无处可调（服务侧已顶到引擎 `--max-num-seqs=15`），所以 `a-arrival` 基座改 **10 槽**，并立三条 pilot 门槛（基座 p95<300、阶跃后>350、处置后<故障段 85%）。另定：**approve 是执行的硬前置**（账本最新状态必须 `approved`，否则 run 拒跑），`primary_cause` 为 NULL 一律不生成提案（S5 留的 3 条 NULL 就是测试素材） | G6 未过（账本 0 行） | — | `action_row` + `db.insert_actions` + 账本自检（纯 CPU） |
 | 12-10 | S6 | **处置链跑通 + 判据出数 + 阶段报告（G6 待裁）**。`agent/{instruct,propose,gate,execute}` + `run.py::action_plan` 调度；三个自检 53 项，`make test` **225**。账本 **48 行**（proposed 12/approved 12/executed 11/observed 8/undone 5），**一条完整链** `a-conc-s103|apply`。四段实测：conc 两条 229/509→228 与 224/1171→232；arrival 两条 pilot 216~222/488~754→231。**处置后绝对 P95 落在 227.8–232.4（极差 2%）**，而降幅百分比不可复现（−55.3% vs −80.2%，24.9 pp > 预注册 20）。**三次跑踩了三次同一个边界**（①撤销把 apply 置终态后写不进 observed——s101 缺行留作物证；②81 s 时 requests 未落库——s102 aborted；③改用内存记录会漏掉在飞最慢请求、把 after 算好，方向恰好支持「处置有效」——否掉）。最终口径：81 s 真撤销、run 后按 observed→undone→observed 补账本。**arrival 撤销判据结构性失效**（29.8%/36.8%>25%：增长型故障的故障段不是稳态，3.5→3.2 反而更差）。**两处预注册缺陷**：undo.second「撤销后不再新发告警」与 D-37 自相矛盾（实测 w01 报→处置段静默→w05 又报）；arrival 基座沿用 2.67 rps 时 10 槽 w0 P95 已 638 ms（门槛 300）。**未交付**：`isolate_long` 与 a-len（改动会触碰 `_collect`/`_pending`/`_inflight` 三处共享状态，宁留缺口不硬改）。验收：`make accept` 5/5 全 10/10、`s2_check_boundary` 2/2。报告 `docs/reports/S6-stage-report.md` | **G6 部分达成**（可复现 FAIL、撤销 conc 成立/arrival 不成立） | — | 裁 G6 → S7 |
+| 12-10 | S6 | **第 5–6 步：三类动作全部实现；isolate_long 分流生效但效果为负**。`batcher.set_isolate_long`：**单循环内按类交替取队列**（不引入第二个并发提交者 → barrier 原子性由结构保证，不需提交锁），`POST /admin/isolate`，`execute.apply` 走它；组批器自检 **83 项**。**三次 pilot 两次是实现缺陷**：①两侧队列都空时主循环睡死在长队列 → 140/300 成功、70 still_queued；②`ReqRecord` 没有 `prompt_class`（类别是客户端概念，服务端只有 token 数）→ 隔离窗口 90 条全 500；③修完第三次 300/300 干净，但 **after 2141 vs 故障 797（+169%）**，撤销回归 77.6%。**查批内混装**：f-len 16 → a-len-p3 **8**（减半未清零），说明分流真在起作用，但**没有带来延迟改善**——「尾效应=批内混装」这个因果假设在本数据上未被支持。arrival 类的撤销判据结构性失效（29.8%/36.8% > 25%）。结论：G6 建议不通过（可复现 FAIL + 效果为负 + 判据缺陷）。 | **G6 建议不通过** | — | 裁 G6 / 出 s6_v2 / 进 S7 |
 
 
 
