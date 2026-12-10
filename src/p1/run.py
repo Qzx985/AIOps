@@ -1201,15 +1201,20 @@ def run_once(man: Manifest, *, db_path: Path, skip_guard: bool = False,
                 "startup_seconds": health.get("startup_seconds"),
                 "kv_cache": info.get("kv_cache"),
                 "kv_cache_memory_bytes": cfg.kv_cache_memory_bytes,
-                "policy": cfg.policy,
-                "max_wait_ms": man.max_wait_ms,
-                # S3：攒批目标与预算必须和 summary 一起留档——批大小是它们的直接函数，
-                # 不记下来事后无法解释"这批为什么是 8 条"
-                "batch_target": cfg.batch_target,
-                "token_budget": cfg.token_budget or cfg.max_num_batched_tokens,
+                # **一律取服务端自报的生效值（/info），不取 run.py 侧读到的文件值。**
+                # 坑：这里原来取 `cfg.batch_target`，而 run.py 的 cfg 是从服务配置文件
+                # 读的、**没有经过命令行 overrides**，于是 34 个 run 的 summary 全都记成
+                # batch_target=1，实际跑的是 manifest 的 8（服务日志 "[startup] batcher ready"
+                # 那行是原始记录）。批大小是 batch_target 的直接函数，这个字段记错，
+                # 事后解释"这批为什么这么小"就会指错原因。
+                "policy": info.get("policy", cfg.policy),
+                "max_wait_ms": info.get("max_wait_ms", man.max_wait_ms),
+                "batch_target": info.get("batch_target", cfg.batch_target),
+                "token_budget": (info.get("token_budget")
+                                 or cfg.token_budget or cfg.max_num_batched_tokens),
                 # 测量仪器的设置要和数据一起留档：换了自旋窗口，client_lag 就不可比了
                 "loadgen": {"spin_us": loop.spin_us, "max_in_flight": man.max_in_flight},
-                "starvation_n": man.starvation_n if man.policy == "budget" else None,
+                "starvation_n": (info.get("starvation_n") if man.policy == "budget" else None),
                 # S4：运行中执行过的配置变更。不记下来，事后看到 summary 里的
                 # 平均批大小/并发会以为是一个定常系统，实际中途换过容量。
                 "config_changes": changes,

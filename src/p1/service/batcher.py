@@ -576,6 +576,17 @@ class BarrierBatcher:
         detail = {**detail, "max_wait_ms_cfg": self.max_wait_ms,
                   "batch_target_cfg": self.batch_target,
                   "policy": self.policy, **self._last_pack}
+        # `batches` 表只有 notes 这一个自由文本列，没有 timing 列 ——
+        # 所以"截断发生过"这件事**必须写进 notes**，否则它只活在内存里。
+        # 按 B.14「抓不到的等于没发生」：一次没落库的处置痕迹，事后无法证明处置落地
+        # （a-len-p5 就是这样：跑完才发现"截断到底触发了没有"查不到）。
+        notes: list[str] = []
+        if detail.get("pause_error"):
+            notes.append(f"pause 失败已降级为普通 gather：{detail['pause_error']}")
+        if "truncated_to_free_slots" in detail:
+            notes.append(
+                f"等槽截断：按当前 {detail['truncated_to_free_slots']} 个空槽发车，"
+                f"余 {detail.get('truncated_back_to_pending')} 条退回 pending 队首")
         return BatchMeta(
             batch_id=batch_id,
             policy=self.policy,
@@ -588,7 +599,6 @@ class BarrierBatcher:
             max_wait_ms=round(waits[oldest] / 1e6, 3),
             oldest_request_id=batch[oldest].request_id,
             request_ids=[r.request_id for r in batch],
-            notes=(f"pause 失败已降级为普通 gather：{detail['pause_error']}"
-                   if detail.get("pause_error") else None),
+            notes=("；".join(notes) or None),
             timing=detail,
         )
