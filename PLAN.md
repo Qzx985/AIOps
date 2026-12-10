@@ -6,7 +6,7 @@
 > S2 的详细交接单 `docs/handoff/S2-handoff.md` 保留作流程物证（其 §5 的 gather 方案已被证伪，见 S2 报告 §4.1）。
 > **S4 开工看 `docs/handoff/S4-handoff.md`**（S3 交接单 `S3-handoff.md` 同样保留作物证）。
 
-**当前状态**：`main = 9e43b7f`（S6 + S6-v2 已合入，**未过 G6、无 g6 tag**，tag 只到 `g5`） ｜ 最近更新 2026-12-10 ｜ 账本 **98 行** / 处置组 12 个 run ｜ 验收 `make test` **274** / 组批器 **93** / `make accept` **10/10** / 边界 **PASS** ｜ 判据 v2 已定稿、等槽修复已落、a-len 方差 **2.1×** 已实测（两条单 run 结论作废，见 `docs/reports/S6-v2-stage-report.md`） ｜ **下一步 = S7**：方案 `docs/handoff/S7-holdout-plan.md` 待审，`make eval` 尚未实现
+**当前状态**：`main = 8dcdd4f` ｜ 最近更新 2026-12-10 ｜ **G6 ❌ / G7 ❌，tag 只到 `g5` + `freeze`** ｜ 验收 `make test` **288** / `make eval` 可跑（14 项负例自检）｜ holdout 4 组已跑（seed 901）：h-conc 与 h-normal **过**，h-arrival 挂 effect（24.8%）、h-len 挂 effect（199.5%，但是四次 len 里最好的）→ 见 `docs/reports/S7-holdout-report.md` ｜ **下一步 = S8 交付**
 
 ---
 
@@ -89,7 +89,7 @@
 | S4 故障与规则 | D5 | 三类故障注入、阈值规则、事件合并表 | **G4** 每类可重放；告警能指到 request_id；MTTD 与误报可出数 |
 | S5 归因与混叠 | D6–D7 | 协变量归因、P95 匹配实验、无关变更混淆测试、误诊案例 | **G5** 首选根因正确率可报；**必须有一个真实误诊或记录不足案例** |
 | S6 处置撤销 | D8 | 指令→提案→审核→执行→观察窗→撤销、action ledger | **G6 ❌ 2026-12-10 不通过**（判据一 FAIL：降幅差 24.9pp > 20，因为分母不稳；判据二 FAIL：arrival 撤销 29.8/36.8% > 25%，因为判据与 D-37 矛盾）→ **不打 g6**，见 `docs/reports/S6-gate-verdict.md`；同批请求前后 P95 对比可复现；撤销后指标可回 |
-| S7 冻结留出 | D9 | `git tag freeze`、holdout 评测结果、`make eval` | **G7** holdout 分数在冻结之后产生（方案待审：`docs/handoff/S7-holdout-plan.md`） |
+| S7 冻结留出 | D9 | `git tag freeze`(795faf2)、holdout 4 组、`make eval` | **G7 ❌ 2026-12-10 不通过**：h-conc/h-normal 过，**h-arrival 挂 effect（24.8%>15%）**、h-len 挂 effect（199.5%，但 675.9 是四次 len 里最好的）→ **不打 g7**，见 `docs/reports/S7-holdout-report.md`；holdout 分数在冻结之后产生 |
 | S8 报告与仓库 | D10–D11 | README、逐事件表、调查记录、图表、分工 | **G8** 别人按 README 一条命令能跑 |
 
 **超期砍单顺序**：① run 窗口 90 s → 60 s；② 混叠迭代 3 → 2 次；③ 智能体改为「规则拟动作 + LLM 写理由」。
@@ -405,6 +405,7 @@ D:\AIOps\
 | 12-10 | S6 | **a-len-p5 与 p6（方差把结论推翻）**：p5 判据①短排队 1958 FAIL（②prefill 258、③混装 0 PASS）；p6 同配置只换 seed 102 → 处置段 **1026.1**、短排队 **938**、prefill 249。**同配置两次跑差 2.1×**，按 p6 跑前写死的判读规则触发"方差>40%→单 run 结论作废"：S6「隔离反噬 445→1919」与「等槽截断无效 1958 vs 1918」**同时作废**；「隔离对 prefill 有效」反而加强（255/258/249，极差 3.5%，混装 0/0/0）。同轮修三个缺陷：截断痕迹未落库（改写 batches.notes）、`summary.batch_target` 记成文件默认值 1（实跑 8，34 个 run 全错，改取 /info）、run.py 先 observe 后 diagnose（新 run 的 observed 必为 not_measured，已挪到前面且只对处置组）。验收 274/93/10-10/边界 PASS | **G6 不通过（已签）** | 无 | S7 holdout 只测稳的量（prefill / 混装 / 事件级），不测排队 p95 |
 | 12-10 | S6→S7 | **s6v2 合入 main（9e43b7f，第二次例外）+ 补阶段报告与 S7 方案**。裁决书 §6.1 记明：§D 要求 S7 从 `main` 切，所以 s6v2 必须合；仍**不打 g6**。顺带写出一条结构问题——**门禁对 tag 有约束力、对 `main` 没有**，两次破例都靠文档兜着。新增 `docs/reports/S6-v2-stage-report.md`（§5 结论降级表：三条单 run 结论作废/"隔离对 prefill 有效"加强）、`docs/handoff/S7-holdout-plan.md`（待审）。**发现 PLAN §5 原定 holdout seed 901 从未跑过，而我在方案里误写成 103/104——已改回 901**：103 是 S6 四条正结果之一，绝不能当 holdout。合入后在 main 上复验 274 / 10-10 | **G6 不通过（已签）** | 无 | 拍板方案 §9 三件 → `make eval` → freeze → holdout 4 组 |
 | 12-10 | S7 | **holdout 预注册 + freeze（795faf2）**。生成 `h-{conc,arrival,len,normal}-s901`（4 份 manifest + 真值）：seed **901**（PLAN 原定、从未跑过；101~104 全部排除，103 是 S6 四条正结果之一）。生成器加 `--prefix {a,h}` 与 `--normal`（正常组 = 单相位、config_changes 空、action_plan 空、**真值里无 `remediation` 键**，eval 靠它分派）。放开 run.py 一条校验：原来拒绝「声明 v2 但无 action_plan」，而正常组正是这样——该字段语义是「按哪版判据判」，与有没有动作无关。三份处置组 notes 写死 holdout 预注册。6 条提案已落（agent），3 组闸门按设计拒跑，`h-normal` 无动作直接 PASS。四份都过 `check_env`。`make test` 288 | **G6 不通过（已签）** | `freeze` | 6 条 approve → 跑 4 组 → `make eval` |
+| 12-10 | S7 | **holdout 跑完，G7 判 FAIL（2/4）**。冻结后跑（freeze=795faf2，freeze..HEAD 只有 PLAN.md 文档改动，已核验），6 条 approve 全 human:Qzx985，四组 0 失败请求。h-conc 过（703→230，偏 2.2%）、h-normal 过（7 窗零告警，**全项目第一次验证不误报**）；**h-arrival 挂 effect 24.8%>15%**（fault 883→after 279，而 S6 两条 pilot 是 230.6/231.2，差 21%）；**h-len 挂 effect 199.5%**（after 675.9，却是四次 len 里最低——S6 是 2141/2217/1026）。四组的 fault_valid 与 undo 全部成立。按预注册**不改判据、不重跑**：h-len 像'判据对类别不适配'，h-arrival 像'阈值贴噪声'，但 N=1 证据不足，现在改等于改到通过。另记一处日志歧义：observe 打印的是整体判定而非被观察段，账本字段无误，冻结期不改 | **G7 不通过** | `freeze` | 写 S7 报告（已写）→ S8 交付 |
 
 
 
