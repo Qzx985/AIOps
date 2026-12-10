@@ -534,6 +534,62 @@ def t_bad_policy() -> None:
     check("未知 policy 直接拒绝（不许默默当成 fcfs）", False)
 
 
+async def t_hot_limit() -> None:
+    """S4：运行中改并发上限（`f-conc` 走这条路）。
+
+    这个入口最危险的失败不是"改错了值"，而是**改成一个不报错、不超时、
+    就是不干活的状态**：新上限 < batch_target 时空槽数永远到不了 N，
+    组批器永久阻塞。构造期有断言挡它，热改会把那道保护绕过去，所以必须单独测。
+    """
+    def mk(cap: int, bt: int) -> BarrierBatcher:
+        return BarrierBatcher(engine=FakeEngine(), admit_q=asyncio.Queue(),
+                              max_num_seqs=cap, spawn=lambda r, c: asyncio.sleep(0),
+                              batch_target=bt, log=lambda *_: None)
+
+    b = mk(15, 8)
+    r = b.set_max_num_seqs(8)
+    check("热降上限生效（15→8）", b.max_num_seqs == 8 and r["old"] == 15 and r["new"] == 8)
+    check("降到等于 batch_target 时标出会退化为串行批",
+          r["degraded_to_serial"] is True,
+          "等全部 8 个槽空才发车，不是普通的并发上限")
+
+    try:
+        b.set_max_num_seqs(6)
+        check("降到 batch_target 以下被拒（否则组批器永久死等）", False)
+    except ValueError as e:
+        check("降到 batch_target 以下被拒（否则组批器永久死等）", True, str(e)[:60])
+    check("被拒后上限没被改动（不许改一半）", b.max_num_seqs == 8)
+
+    try:
+        b.set_max_num_seqs(0)
+        check("上限 0 被拒", False)
+    except ValueError as e:
+        check("上限 0 被拒", True, str(e)[:40])
+
+    # 收紧之后，空槽数要按新上限算（在飞 10 条时已无空槽）
+    b._inflight_n = 10
+    check("收紧后空槽按新上限算（在飞 10 > 上限 8 → 0 槽）", b.free_slots() == 0,
+          f"free_slots={b.free_slots()}")
+
+    # 放宽之后必须唤醒等待者，否则新空槽白给
+    b._slot_free.clear()
+    b._inflight_n = 0
+    r = b.set_max_num_seqs(15)
+    check("放宽上限后唤醒等槽的组批器", b._slot_free.is_set() and r["new"] == 15)
+
+    # 收紧后的实际取批条数也要跟着变
+    q: asyncio.Queue = asyncio.Queue()
+    for rec in make_recs(20):
+        q.put_nowait(rec)
+    b2 = BarrierBatcher(engine=FakeEngine(), admit_q=q, max_num_seqs=15,
+                        spawn=lambda rec, c: asyncio.sleep(0), batch_target=1,
+                        log=lambda *_: None)
+    b2.set_max_num_seqs(8)
+    got = await asyncio.wait_for(b2._collect(), timeout=0.5)
+    check("收紧后 _collect 只取新上限那么多（8 条，不是 15）", len(got) == 8,
+          f"{len(got)} 条")
+
+
 async def main() -> int:
     await t_collect_cap()
     await t_wait_first()
@@ -547,6 +603,7 @@ async def main() -> int:
     await t_ids_monotonic()
     await t_passthrough()
     await t_pause_degraded()
+    await t_hot_limit()
     t_bad_policy()
     print(f"\n共 {TOTAL} 项，PASS {TOTAL - len(FAILS)}，FAIL {len(FAILS)}")
     return 0 if not FAILS else 1

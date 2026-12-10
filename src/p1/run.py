@@ -39,7 +39,12 @@ import yaml
 from p1.loadgen import open as lg
 from p1.metrics import timing
 from p1.observe import db as obsdb
-from p1.observe.writer import build_run_spec, provenance, request_row
+from p1.observe.writer import (
+    build_run_spec,
+    config_change_row,
+    provenance,
+    request_row,
+)
 
 REPO = obsdb.REPO_ROOT
 DEFAULT_DB = obsdb.DEFAULT_DB_PATH
@@ -378,7 +383,8 @@ def start_service(cfg_path: str, port: int, log_path: Path,
                   max_wait_ms: float | None = None,
                   starvation_n: int | None = None,
                   batch_target: int | None = None,
-                  token_budget: int | None = None) -> subprocess.Popen:
+                  token_budget: int | None = None,
+                  admin_limit: bool = False) -> subprocess.Popen:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     fp = log_path.open("w", encoding="utf-8")
     env = {**os.environ, "PYTHONPATH": str(REPO / "src"), "PYTHONUNBUFFERED": "1"}
@@ -394,6 +400,10 @@ def start_service(cfg_path: str, port: int, log_path: Path,
         cmd += ["--batch-target", str(int(batch_target))]
     if token_budget is not None:
         cmd += ["--token-budget", str(int(token_budget))]
+    if admin_limit:
+        # S4：只有声明了 config_changes 的 run 才打开 /admin/limit。
+        # 普通 run 的对外接口与 S3 完全一致——这个入口不该无条件存在。
+        cmd += ["--admin-limit"]
     proc = subprocess.Popen(
         cmd,
         cwd=str(REPO), env=env, stdout=fp, stderr=subprocess.STDOUT,
@@ -763,6 +773,67 @@ def _batch_rows(session_dir: str | None, run_id: str, policy: str) -> list[tuple
     return out
 
 
+async def apply_config_changes(man: Manifest, base_url: str, store: obsdb.ObsDB,
+                               t0_ns: int, config_version: str) -> list[dict[str, Any]]:
+    """按 manifest 的 `config_changes` 在 at_s 执行变更，并**立即**落 `config_changes` 表。
+
+    三件事刻意这么定：
+
+    1. **每执行一条就写一行**，不等 run 结束再批写。若 run 中途崩了，
+       已经生效的变更仍然留痕——否则事后看到的是一份"配置从没变过"的假记录。
+    2. **记实际生效时刻**（服务返回的 applied_ns），不记计划时刻。
+       两者之差就是执行抖动，把它抹平等于谎报"我们严格准时"。
+       计划时刻在 manifest 里（`at_s`，随 manifest 哈希进库），不需要重复存。
+    3. **失败要吵**：HTTP 非 200 或返回 error 就抛，不许降级成"变更没生效但继续跑"。
+       跑完一个"本该中途降容量却没降"的 run，比跑失败更糟——它会产出一份看似
+       正常的故障实验数据。
+
+    这里**不知道也不问**这次变更是什么性质（是不是故障注入），B.12 的标签隔离。
+    """
+    out: list[dict[str, Any]] = []
+    for i, ch in enumerate(man.config_changes):
+        target = t0_ns + int(round(ch["at_s"] * timing.NS_PER_S))
+        while True:
+            d = target - time.perf_counter_ns()
+            if d <= 0:
+                break
+            # 远则粗睡、近则细睡：45 s 的等待不该变成九千次唤醒
+            await asyncio.sleep((d - 50_000_000) / timing.NS_PER_S if d > 50_000_000
+                                else min(d, 5_000_000) / timing.NS_PER_S)
+
+        change_id = f"{man.run_id}-cc{i:02d}"
+        try:
+            r = httpx.post(f"{base_url}/admin/limit",
+                           json={"max_num_seqs": ch["value"]}, timeout=10.0)
+        except httpx.HTTPError as e:
+            raise RuntimeError(
+                f"{change_id}: 变更请求失败（at_s={ch['at_s']}）：{e}") from e
+        if r.status_code != 200:
+            raise RuntimeError(
+                f"{change_id}: 服务拒绝变更（HTTP {r.status_code}）：{r.text[:200]}")
+        body = r.json()
+        applied_ns = int(body.get("applied_ns") or time.perf_counter_ns())
+
+        store.insert_config_changes([config_change_row(
+            change_id=change_id, run_id=man.run_id, ts_ns=applied_ns,
+            source="manifest", config_key=str(ch["key"]),
+            old_value=body.get("old"), new_value=body.get("new"),
+            config_version=config_version,
+            note=f"at_s={ch['at_s']:g}；计划与实际差 "
+                 f"{(applied_ns - target) / timing.NS_PER_MS:.1f} ms",
+        )])
+        out.append({"change_id": change_id, "at_s": ch["at_s"],
+                    "applied_ns": applied_ns, "old": body.get("old"),
+                    "new": body.get("new"),
+                    "degraded_to_serial": body.get("degraded_to_serial")})
+        print(f"[change] {change_id}: {ch['key']} {body.get('old')} -> {body.get('new')}"
+              f"（计划 {ch['at_s']:g}s，实际偏 "
+              f"{(applied_ns - target) / timing.NS_PER_MS:+.1f} ms"
+              + ("；已退化为串行批" if body.get("degraded_to_serial") else "") + "）",
+              flush=True)
+    return out
+
+
 def run_once(man: Manifest, *, db_path: Path, skip_guard: bool = False,
              allow_dirty: bool = False) -> int:
     if not skip_guard:
@@ -832,7 +903,9 @@ def run_once(man: Manifest, *, db_path: Path, skip_guard: bool = False,
                              batch_target=(man.batch_target
                                            if man.policy != "passthrough" else None),
                              token_budget=(man.token_budget
-                                           if man.policy == "budget" else None))
+                                           if man.policy == "budget" else None),
+                             # S4：只有声明了 config_changes 的 run 才开这个入口
+                             admin_limit=bool(man.config_changes))
         print(f"[service] pid={proc.pid} 启动中，日志 {log_path}", flush=True)
         health = wait_ready(base_url, proc, log_path)
         print(f"[service] ready，startup={health.get('startup_seconds')}s", flush=True)
@@ -855,9 +928,34 @@ def run_once(man: Manifest, *, db_path: Path, skip_guard: bool = False,
         # 窗口起点要落库：summary 与事后复算都靠它，不能只活在内存里
         store.set_load_t0(man.run_id, loop.t0_ns)
         t0 = time.time()
-        results = asyncio.run(loop.run())
+
+        async def _drive() -> tuple[list[Any], list[dict[str, Any]]]:
+            """发车与"到点改配置"并行跑。
+
+            两者必须同时起：变更的 at_s 是相对 load_t0 的，晚起就等于整体后移。
+            发车先抛异常时要把变更任务取消掉，否则它会一直睡到 45 s 才醒，
+            白占一段时间还可能在服务已经停掉之后去打端口。
+            """
+            load_task = asyncio.create_task(loop.run())
+            chg_task = (asyncio.create_task(apply_config_changes(
+                man, base_url, store, loop.t0_ns, spec.manifest_sha256))
+                if man.config_changes else None)
+            try:
+                loaded = await load_task
+                changes = await chg_task if chg_task is not None else []
+            except BaseException:
+                if chg_task is not None:
+                    chg_task.cancel()
+                    await asyncio.gather(chg_task, return_exceptions=True)
+                raise
+            return loaded, changes
+
+        results, changes = asyncio.run(_drive())
         print(f"[load] {len(results)} 条，{time.time() - t0:.1f}s，{loop.counts()}"
               f"，稳态窗口丢弃前 {man.discard_start_s:g}s", flush=True)
+        if man.config_changes:
+            print(f"[change] 共执行 {len(changes)} 条配置变更（已落 config_changes 表）",
+                  flush=True)
 
         rows = []
         for i, ev in enumerate(warm):
@@ -894,6 +992,10 @@ def run_once(man: Manifest, *, db_path: Path, skip_guard: bool = False,
                 # 测量仪器的设置要和数据一起留档：换了自旋窗口，client_lag 就不可比了
                 "loadgen": {"spin_us": loop.spin_us, "max_in_flight": man.max_in_flight},
                 "starvation_n": man.starvation_n if man.policy == "budget" else None,
+                # S4：运行中执行过的配置变更。不记下来，事后看到 summary 里的
+                # 平均批大小/并发会以为是一个定常系统，实际中途换过容量。
+                "config_changes": changes,
+                "max_num_seqs_start": cfg.max_num_seqs,
                 "engine": info.get("engine"),
                 "host": cfg.host, "port": cfg.port,
             },

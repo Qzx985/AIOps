@@ -363,3 +363,47 @@ def incident_row(
         evidence_json=json.dumps(evidence, ensure_ascii=False, sort_keys=True),
         event_key=event_key, merged_into=merged_into,
     )
+
+
+# ============================================================================
+# 配置变更行（S4）
+# ============================================================================
+
+CHANGE_SOURCES = ("manifest", "action", "manual", "engine")
+
+
+def config_change_row(
+    *,
+    change_id: str,
+    run_id: str,
+    ts_ns: int,
+    source: str,
+    config_key: str,
+    new_value: Any,
+    config_version: str,
+    old_value: Any = None,
+    action_id: str | None = None,
+    note: str | None = None,
+) -> tuple[Any, ...]:
+    """一行配置变更。**值统一存文本**：schema 里是 TEXT，因为不同键的类型不同
+    （并发上限是整数、抵达率是浮点、策略是字符串），存成文本才能共用一张表。
+
+    `ts_ns` 必须是**实际生效时刻**，不是计划时刻。计划时刻在 manifest 里（at_s），
+    两者之差就是执行抖动——把它抹平等于谎报"我们严格准时"。
+    """
+    if source not in CHANGE_SOURCES:
+        raise ValueError(f"{change_id}: 非法 source {source!r}，只支持 {CHANGE_SOURCES}")
+    if not change_id or not run_id or not config_key:
+        raise ValueError("change_id / run_id / config_key 都必须非空")
+    if not config_version:
+        # 变更后的配置版本必须留痕，否则"撤销回到哪个版本"无从谈起（B.15 的同一条精神）
+        raise ValueError(f"{change_id}: 缺 config_version——变更后回不到任何确定状态")
+    if ts_ns <= 0:
+        raise ValueError(f"{change_id}: ts_ns 必须是正的单调钟纳秒")
+    if new_value is None:
+        raise ValueError(f"{change_id}: new_value 不能为空")
+    return (
+        change_id, run_id, int(ts_ns), source, config_key,
+        None if old_value is None else str(old_value),
+        str(new_value), config_version, action_id, note,
+    )

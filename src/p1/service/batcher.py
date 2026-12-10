@@ -131,6 +131,44 @@ class BarrierBatcher:
         self._slot_free = asyncio.Event()
         self.batches: list[BatchMeta] = []
 
+    # ---------------------------------------------------------------- 热改上限
+    def set_max_num_seqs(self, value: int, *, batch_target: int | None = None) -> dict:
+        """运行中改并发上限（S4 的 `f-conc` 走这条路，ADR 0005 D-25）。
+
+        **为什么必须有这个入口，而不是重启服务改引擎参数**：
+        `max_num_seqs` 是引擎启动参数，改它要重启 -> SSE 全断 -> 产生一批
+        error/still_queued，那些失败会计入成功率分母，与"过载造成的失败"混在一起分不开
+        （B.9 最忌讳的事）。组批权在服务层（D6/D8），所以有效并发上限本来就是这里这个数；
+        改它确实降低了这个系统的并发上限，且不打断在飞请求。
+
+        **代价（报告必须写）**：这不是"引擎容量上限下降"。引擎侧仍是 15，
+        批次边界校验不受影响（提交的批永远 ≤ 8，引擎不会拆），但故障性质要如实描述。
+
+        两条硬约束，都是为了不制造"不报错、不超时、就是不干活"的死状态：
+
+        - `value >= batch_target`：攒批要等够 N 个空槽，空槽数永远到不了 N 就是
+          **永久阻塞**（本文件构造时那条断言防的就是这个，热改会把构造期的保护绕过去）。
+        - `value >= 1`。
+        """
+        if value < 1:
+            raise ValueError(f"max_num_seqs 必须 ≥ 1：{value}")
+        bt = self.batch_target if batch_target is None else int(batch_target)
+        if value < bt:
+            raise ValueError(
+                f"新上限 {value} < batch_target={bt}：空槽数永远到不了 {bt}，"
+                f"组批器会永久阻塞且不报错（S3 踩过的同类失败）")
+        old = self.max_num_seqs
+        self.max_num_seqs = int(value)
+        # 上限可能被抬高：原来被卡住的 _collect 要能被唤醒，否则新空槽白给。
+        if self.free_slots() > 0:
+            self._slot_free.set()
+        return {"key": "max_num_seqs", "old": old, "new": int(value),
+                "inflight_now": self._inflight_n,
+                "free_slots_now": self.free_slots(),
+                "degraded_to_serial": int(value) == bt,
+                "note": ("新上限等于 batch_target：会退化成'等全部槽空才发车'的串行批"
+                         if int(value) == bt else "")}
+
     # ---------------------------------------------------------------- 主循环
     async def run(self) -> None:
         while True:

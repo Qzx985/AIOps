@@ -257,11 +257,26 @@ DIAGNOSIS_COLUMNS: tuple[str, ...] = (
     "notes",
 )
 
+# config_changes 的列顺序（S4：run 中途执行的配置变更要留痕）
+CONFIG_CHANGE_COLUMNS: tuple[str, ...] = (
+    "change_id",
+    "run_id",
+    "ts_ns",
+    "source",
+    "config_key",
+    "old_value",
+    "new_value",
+    "config_version",
+    "action_id",
+    "note",
+)
+
 
 REQUEST_INSERT_SQL = _insert_sql("requests", REQUEST_COLUMNS)
 BATCH_INSERT_SQL = _insert_sql("batches", BATCH_COLUMNS)
 INCIDENT_INSERT_SQL = _insert_sql("incidents", INCIDENT_COLUMNS)
 DIAGNOSIS_INSERT_SQL = _insert_sql("diagnoses", DIAGNOSIS_COLUMNS)
+CONFIG_CHANGE_INSERT_SQL = _insert_sql("config_changes", CONFIG_CHANGE_COLUMNS)
 
 
 # ============================================================================
@@ -429,6 +444,14 @@ class ObsDB:
             return 0
         with self.tx() as c:
             c.executemany(DIAGNOSIS_INSERT_SQL, rows)
+        return len(rows)
+
+    def insert_config_changes(self, rows: Iterable[Sequence[Any]]) -> int:
+        rows = list(rows)
+        if not rows:
+            return 0
+        with self.tx() as c:
+            c.executemany(CONFIG_CHANGE_INSERT_SQL, rows)
         return len(rows)
 
     # ---------------------------------------------------------------- 读回原始行

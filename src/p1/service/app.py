@@ -237,10 +237,14 @@ async def _persist_batch(app: FastAPI, meta: Any) -> None:
 
 
 def build_app(config_path: str | None = None,
-              overrides: dict[str, Any] | None = None) -> FastAPI:
+              overrides: dict[str, Any] | None = None,
+              *, admin_limit: bool = False) -> FastAPI:
     app = FastAPI(title="p1 inference service", lifespan=lifespan)
     app.state.config_path = config_path or os.environ.get(CONFIG_ENV)
     app.state.cfg_overrides = overrides or {}
+    # S4：默认关闭。只有 manifest 声明了 config_changes 的 run 才会打开它
+    # （由 run.py 透传），普通 run 的对外接口与 S3 完全一致。
+    app.state.admin_limit_enabled = bool(admin_limit)
 
     @app.get("/healthz")
     async def healthz() -> JSONResponse:
@@ -268,6 +272,45 @@ def build_app(config_path: str | None = None,
         d["kv_cache_tokens_hint"] = 26624
         d["session_dir"] = str(app.state.session_dir)
         return JSONResponse(d)
+
+    @app.post("/admin/limit")
+    async def admin_limit(request: Request) -> JSONResponse:
+        """热改组批器的并发上限（S4 / ADR 0005 D-25）。
+
+        **默认关闭**：只有服务以 `--admin-limit` 启动时才可用。
+        理由：这是"运行中改变系统容量"的入口，开着它等于给任何本地进程
+        一个降容量的开关；不跑故障实验时它不该存在。
+
+        它改的是**组批器的 max_num_seqs**，不是引擎的。报告里不许写成
+        "引擎 max_num_seqs 降到 8"（见 batcher.set_max_num_seqs 的说明）。
+        """
+        if not getattr(app.state, "admin_limit_enabled", False):
+            return JSONResponse(
+                {"error": "admin/limit 未启用（服务需以 --admin-limit 启动）"},
+                status_code=403)
+        batcher = getattr(app.state, "batcher", None)
+        if batcher is None:
+            return JSONResponse({"error": "batcher not ready"}, status_code=503)
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            return JSONResponse({"error": "body must be JSON"}, status_code=400)
+        if "max_num_seqs" not in body:
+            return JSONResponse({"error": "缺 max_num_seqs"}, status_code=400)
+        try:
+            result = batcher.set_max_num_seqs(int(body["max_num_seqs"]))
+        except ValueError as e:
+            # 越界的改动一律拒绝，不"尽力而为"：降到 batch_target 以下会让组批器
+            # 永久阻塞且不报错，是最坏的一种失败。
+            return JSONResponse({"error": str(e)}, status_code=409)
+        # cfg 也同步：/info 与 summary 读的是它，两边不一致会让"这批为什么是 8 条"
+        # 事后无法解释。
+        app.state.cfg.max_num_seqs = result["new"]
+        applied_ns = now_ns()
+        print(f"[admin] max_num_seqs {result['old']} -> {result['new']} "
+              f"(inflight={result['inflight_now']}, free={result['free_slots_now']})",
+              flush=True)
+        return JSONResponse({**result, "applied_ns": applied_ns})
 
     @app.post("/generate")
     async def generate(request: Request) -> Any:
@@ -361,6 +404,10 @@ def main() -> None:
     # 走命令行覆盖进 cfg，不进服务配置文件——否则会躲过 manifest 哈希（B.10）。
     ap.add_argument("--batch-target", type=int, default=None)
     ap.add_argument("--token-budget", type=int, default=None)
+    # S4（ADR 0005 D-25）：启用 POST /admin/limit（热改组批器并发上限）。
+    # **默认关闭**——这是"运行中改变系统容量"的入口，不跑故障实验时不该存在。
+    ap.add_argument("--admin-limit", action="store_true",
+                    help="启用 /admin/limit（只给声明了 config_changes 的 run 用）")
     args = ap.parse_args()
 
     cfg = ServiceConfig.load(args.config)
@@ -373,7 +420,7 @@ def main() -> None:
         overrides["batch_target"] = args.batch_target
     if args.token_budget is not None:
         overrides["token_budget"] = args.token_budget
-    application = build_app(args.config, overrides)
+    application = build_app(args.config, overrides, admin_limit=args.admin_limit)
     import uvicorn
 
     uvicorn.run(

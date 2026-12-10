@@ -1,0 +1,30 @@
+{
+  "run_id": "s4-pilot-f-len-s101",
+  "label_version": 1,
+  "fault_class": "f-len",
+  "fault_dim": "prompt_mix",
+  "fault_onset_s": 45.0,
+  "fault_onset_ref": "runs.load_t0_ns + fault_onset_s * 1e9",
+  "window_s": 15.0,
+  "window_mode": "non_overlapping",
+  "seed": 101,
+  "injected": {
+    "phases": [
+      {
+        "start_s": 0.0,
+        "arrival_rate_rps": 2.67,
+        "prompt_mix": "short"
+      },
+      {
+        "start_s": 45.0,
+        "arrival_rate_rps": 2.67,
+        "prompt_mix": "mixed"
+      }
+    ],
+    "config_changes": []
+  },
+  "strength_rule": "长请求占比取 S3 mixed 档的既有比例，不新造混合比",
+  "expected_signal": "长请求混入同批，用它们自己的 prefill 拖住整批的 short 请求（S3 §4.4 机制）",
+  "readable_by": "只有 eval/ 下程序（AGENT.md B.12）；src/p1/diag 与 src/p1/agent 不得出现上述字段名",
+  "created_at": "2026-12-10T09:48:01+08:00"
+}

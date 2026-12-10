@@ -1,0 +1,31 @@
+{
+  "run_id": "s4-pilot-f-conc10-s101",
+  "label_version": 1,
+  "fault_class": "f-conc",
+  "fault_dim": "batcher.max_num_seqs",
+  "fault_onset_s": 45.0,
+  "fault_onset_ref": "runs.load_t0_ns + fault_onset_s * 1e9",
+  "window_s": 15.0,
+  "window_mode": "non_overlapping",
+  "seed": 101,
+  "injected": {
+    "phases": [
+      {
+        "start_s": 0.0,
+        "arrival_rate_rps": 2.67,
+        "prompt_mix": "short"
+      }
+    ],
+    "config_changes": [
+      {
+        "at_s": 45.0,
+        "key": "max_num_seqs",
+        "value": 10
+      }
+    ]
+  },
+  "strength_rule": "有效并发降到基座的一半左右，使到达率 2.67 超过降后容量",
+  "expected_signal": "有效并发上限减半，容量随之下降；队列累积，服务侧 queue_wait 先动",
+  "readable_by": "只有 eval/ 下程序（AGENT.md B.12）；src/p1/diag 与 src/p1/agent 不得出现上述字段名",
+  "created_at": "2026-12-10T09:48:11+08:00"
+}

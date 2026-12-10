@@ -43,7 +43,7 @@ import json
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 import yaml
 
@@ -89,14 +89,20 @@ def load_injection(path: Path = SLO_CONFIG) -> dict[str, Any]:
             "version": raw.get("version")}
 
 
-def schedule_for(inj: dict[str, Any], fault: str) -> dict[str, Any]:
+def schedule_for(inj: dict[str, Any], fault: str,
+                 to_override: float | None = None) -> dict[str, Any]:
     """把一类故障翻译成"中性调度"：phases + config_changes。
 
     返回的两块直接进 manifest；不含任何类别名。
+
+    `to_override` **只给 pilot 定档用**：`conf/slo_v2.yaml::injection` 里的 `to`
+    是规则推出的起点值，ADR 0005 已写明"故障强度由 pilot 定"。
+    正式 run 必须用配置值——否则强度就成了随手写的数字，失去预注册的意义。
     """
     base = inj["base"]
     onset = float(inj["fault_onset_s"])
     cls = inj["classes"][fault]
+    to = cls["to"] if to_override is None else to_override
 
     phases = [{
         "start_s": 0.0,
@@ -108,24 +114,25 @@ def schedule_for(inj: dict[str, Any], fault: str) -> dict[str, Any]:
     if fault == "f-arrival":
         phases.append({
             "start_s": onset,
-            "arrival_rate_rps": float(cls["to"]),
+            "arrival_rate_rps": float(to),
             "prompt_mix": str(base["prompt_mix"]),
         })
     elif fault == "f-len":
         phases.append({
             "start_s": onset,
             "arrival_rate_rps": float(base["arrival_rate_rps"]),
-            "prompt_mix": str(cls["to"]),
+            "prompt_mix": str(to),
         })
     elif fault == "f-conc":
         # 不改负载：序列与正常 run 逐条相同，只在中途改一次并发上限。
         # 这样"检测到的是配置变更的影响"这件事没有别的解释（单因子）。
-        changes.append({"at_s": onset, "key": "max_num_seqs", "value": int(cls["to"])})
+        changes.append({"at_s": onset, "key": "max_num_seqs", "value": int(to)})
     else:
         raise SystemExit(f"未知故障类 {fault!r}")
 
     return {"phases": phases, "config_changes": changes,
-            "onset_s": onset, "to": cls["to"], "rule": cls.get("rule", "")}
+            "onset_s": onset, "to": to, "rule": cls.get("rule", ""),
+            "to_overridden": to_override is not None}
 
 
 def build_manifest(run_id: str, seed: int, fault: str, sched: dict[str, Any],
@@ -266,16 +273,22 @@ def windows_table(plan: lg.Plan, *, t_start_s: float, window_s: float,
     return rows
 
 
-def assert_no_label_leak(man_doc: dict[str, Any], fault: str) -> None:
+def assert_no_label_leak(doc: dict[str, Any], fault: str,
+                         *, allow_in: Iterable[str] = ("run_id:",)) -> None:
     """manifest 里不许出现故障类别（B.12 的可执行版本）。
 
-    只检查 run_id 之外的部分：PLAN §6 的命名规则要求 run_id 带 `f-` 前缀，
-    那处泄漏无法在本脚本内消除，已记为残余风险（ADR 0005 §8）。
-    但 notes / workload / config_changes 这些**由本脚本生成**的字段必须干净——
+    `allow_in` 是**豁免行**：PLAN §6 的命名规则要求 run_id（以及由它派生的文件名）
+    带 `f-` 前缀，那处泄漏无法在脚本内消除，已记为残余风险（ADR 0005 §8）。
+    除这几行外，notes / workload / config_changes / 头注释必须干净——
     "自觉遵守" 迟早会破，写成断言才守得住。
     """
-    probe = {k: v for k, v in man_doc.items() if k != "run_id"}
-    text = yaml.safe_dump(probe, allow_unicode=True)
+    if "file" in doc and len(doc) == 1:
+        lines = str(doc["file"]).splitlines()
+    else:
+        lines = yaml.safe_dump({k: v for k, v in doc.items() if k != "run_id"},
+                               allow_unicode=True).splitlines()
+    kept = [ln for ln in lines if not any(tok in ln for tok in allow_in)]
+    text = "\n".join(kept)
     banned = [fault, "f-arrival", "f-len", "f-conc",
               "fault_class", "root_cause", "label", "is_holdout"]
     hits = sorted({b for b in banned if b in text})
@@ -296,6 +309,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--dry-run", action="store_true",
                     help="（默认行为）只重建序列并自检，不写任何文件")
     ap.add_argument("--slo-config", default=str(SLO_CONFIG))
+    ap.add_argument("--to", default=None,
+                    help="pilot 定档专用：覆盖 conf/slo_v2.yaml 里的 to 值。"
+                         "正式 run 不许用它（强度必须来自预注册配置）")
     args = ap.parse_args(argv)
 
     if args.write and args.dry_run:
@@ -303,10 +319,19 @@ def main(argv: list[str] | None = None) -> int:
 
     cfg = load_injection(Path(args.slo_config))
     inj, det = cfg["injection"], cfg["detection"]
-    sched = schedule_for(inj, args.fault)
+    to_override = None
+    if args.to is not None:
+        to_override = float(args.to) if args.fault != "f-len" else None
+        if args.fault == "f-len":
+            raise SystemExit("f-len 的 to 是 prompt_mix（字符串），不接数值覆盖")
+    sched = schedule_for(inj, args.fault, to_override)
 
     run_id = args.run_id or f"{args.fault}-s{args.seed}"
     pilot = run_id.startswith("s4-pilot-")
+    if sched["to_overridden"] and not pilot:
+        raise SystemExit(
+            f"--to 只给 pilot 用；run_id={run_id} 不是 pilot（应以 s4-pilot- 开头）。"
+            f"正式 run 的强度必须来自 conf/slo_v2.yaml")
     man_doc = build_manifest(run_id, args.seed, args.fault, sched, inj, pilot=pilot)
     truth = build_truth(run_id, args.seed, args.fault, sched, inj, det)
     assert_no_label_leak(man_doc, args.fault)
@@ -396,7 +421,7 @@ def main(argv: list[str] | None = None) -> int:
     RUNS_DIR.mkdir(parents=True, exist_ok=True)
     TRUTH_DIR.mkdir(parents=True, exist_ok=True)
     header = (
-        f"# {man_path.name} — S4 故障 run（{args.fault} 类，seed={args.seed}）\n"
+        f"# {man_path.name} — S4 故障 run（seed={args.seed}）\n"
         f"#\n"
         f"# 本文件由 scripts/inject_fault.py 生成，参数全部来自 conf/slo_v2.yaml::injection。\n"
         f"# 注意：这里只声明\"第 {sched['onset_s']:g} 秒负载/配置变了一次\"，\n"
@@ -404,9 +429,11 @@ def main(argv: list[str] | None = None) -> int:
         f"# 预注册：必须在跑之前 commit（make run 拒脏 conf）。\n"
         f"# 一个 run_id 只跑一次，改任何参数 = 新 run_id（AGENT.md B.5）。\n\n"
     )
-    man_path.write_text(
-        header + yaml.safe_dump(man_doc, allow_unicode=True, sort_keys=False),
-        encoding="utf-8")
+    man_text = header + yaml.safe_dump(man_doc, allow_unicode=True, sort_keys=False)
+    # 头注释也一起查：注释对解析器不可见，但 `conf/` 是预注册物证，
+    # grep 一下就能看到类别，等于把标签留在了 manifest 里。
+    assert_no_label_leak({"file": man_text}, args.fault, allow_in={"run_id:", man_path.name})
+    man_path.write_text(man_text, encoding="utf-8")
     truth_path.write_text(
         json.dumps(truth, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(f"\n[write] {man_path.relative_to(REPO)}")

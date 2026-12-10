@@ -1,0 +1,30 @@
+{
+  "run_id": "s4-pilot-f-arrival-s101",
+  "label_version": 1,
+  "fault_class": "f-arrival",
+  "fault_dim": "arrival_rate_rps",
+  "fault_onset_s": 45.0,
+  "fault_onset_ref": "runs.load_t0_ns + fault_onset_s * 1e9",
+  "window_s": 15.0,
+  "window_mode": "non_overlapping",
+  "seed": 101,
+  "injected": {
+    "phases": [
+      {
+        "start_s": 0.0,
+        "arrival_rate_rps": 2.67,
+        "prompt_mix": "short"
+      },
+      {
+        "start_s": 45.0,
+        "arrival_rate_rps": 4.0,
+        "prompt_mix": "short"
+      }
+    ],
+    "config_changes": []
+  },
+  "strength_rule": "to 必须 > 实测服务容量（fcfs 2.97 / budget 3.50），使队列在故障段持续增长而非短暂抖动",
+  "expected_signal": "到达率越过服务容量后队列持续累积；服务侧 queue_wait 与 short p95 同时抬头",
+  "readable_by": "只有 eval/ 下程序（AGENT.md B.12）；src/p1/diag 与 src/p1/agent 不得出现上述字段名",
+  "created_at": "2026-12-10T09:47:54+08:00"
+}

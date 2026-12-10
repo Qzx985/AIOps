@@ -1,0 +1,41 @@
+# s4-pilot-f-arrival-s101.yaml — S4 故障 run（seed=101）
+#
+# 本文件由 scripts/inject_fault.py 生成，参数全部来自 conf/slo_v2.yaml::injection。
+# 注意：这里只声明"第 45 秒负载/配置变了一次"，
+# 不写这次变更属于哪类故障 —— 那层信息在 eval/ground_truth/（AGENT.md B.12）。
+# 预注册：必须在跑之前 commit（make run 拒脏 conf）。
+# 一个 run_id 只跑一次，改任何参数 = 新 run_id（AGENT.md B.5）。
+
+run_id: s4-pilot-f-arrival-s101
+policy: fcfs
+seed: 101
+workload:
+  prompt_mix: short
+  arrival_rate_rps: 2.67
+  duration_s: 90.0
+  max_tokens: 64
+  max_in_flight: 512
+  long_ratio: 0.0
+  discard_start_s: 6.0
+  phases:
+  - start_s: 0.0
+    arrival_rate_rps: 2.67
+    prompt_mix: short
+  - start_s: 45.0
+    arrival_rate_rps: 4.0
+    prompt_mix: short
+policy_config:
+  max_wait_ms: 50
+  batch_target: 8
+service_config: conf/service/pinned-kv.yaml
+model_revision: b968826d9c46dd6066d109eabc6255188de91218
+engine: vllm 0.34.0
+notes: 'S4 pilot run，seed=101。
+
+  基座：short@2.67 rps / fcfs / batch_target=8 / max_wait=50。
+
+  第 45 s 起负载或配置发生变化（见 phases / config_changes），变更性质不在本文件里记录（AGENT.md B.12）。
+
+  阈值与检测口径：conf/slo_v2.yaml。run 只有 90 s，稳态窗扣掉 discard 6 s 后剩约 84 s。
+
+  统计口径：长短分列；P95 附 n；成功率分母 = 提交数（B.9）。'
