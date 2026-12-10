@@ -201,13 +201,13 @@
 > **未做**：a-len 正式组仍未跑（要 GPU，且应先裁 G6）；同 run 相邻窗的噪声底仍未实测。
 
 ### S7 冻结与留出
-- [x] 方案 `docs/handoff/S7-holdout-plan.md`（**待审**，§9 三件未拍）
+- [x] 方案 `docs/handoff/S7-holdout-plan.md`（§9 三件已拍：a-len 留作探索 / 6 条逐条敲 / make eval 后再冻）
 - [x] `git tag freeze`（2026-12-10，`795faf2`）——判据（`s6_v2.yaml`）/ 代码（含 `make eval`）/ holdout 名单**三件一起冻**；冻完只能改解释、不能改判据
-- [ ] holdout seed **901**（PLAN 原定，从未跑过）。**禁止用 101~104**：它们已参与 S6 的判断，尤其 `a-conc-s103` 是四条正结果之一
-- [ ] 每类 1 组 + 正常 1 组（conc / arrival / len / normal，共 4 组）；`a-len` 只作探索，不参与 G7 判定（方差 2.1×，N=1 判不了）
-- [ ] **判据不测排队 p95**：用 after 绝对 P95（±15%）、prefill（≤300）、混装批次数、事件级越线窗——依据 `S6-v2-stage-report.md` §8
+- [x] holdout seed **901**（PLAN 原定，从未跑过）。**禁止用 101~104**：它们已参与 S6 的判断，尤其 `a-conc-s103` 是四条正结果之一
+- [x] 每类 1 组 + 正常 1 组（conc / arrival / len / normal，共 4 组）；`a-len` 只作探索，不参与 G7 判定（方差 2.1×，N=1 判不了）
+- [x] **判据不测排队 p95**：用 after 绝对 P95（±15%）、prefill（≤300）、混装批次数、事件级越线窗——依据 `S6-v2-stage-report.md` §8
 - [x] **实现 `make eval`**（2026-12-10，`eval/s7_score.py`）：读 ground truth + 库，按 v2 判三条 + 事件；`--selftest` **14 项**（含 7 个负例：effect/undo/not_measured/no_fault/误报/eval_windows/非 holdout guard）；`make test` 288
-- [ ] 分数**只在 freeze 之后**写；通过才打 `g7`，不通过则报告写清哪条没过、**不许改判据重判**
+- [x] 分数**只在 freeze 之后**写（已写）；`g7` **未打**；不通过的原因已写进 `S7-holdout-report.md`，**未改判据重判**
 
 ### S8 报告与仓库
 - [ ] README（环境、启动、注入、回放、评测、清理命令）
