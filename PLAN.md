@@ -6,7 +6,7 @@
 > S2 的详细交接单 `docs/handoff/S2-handoff.md` 保留作流程物证（其 §5 的 gather 方案已被证伪，见 S2 报告 §4.1）。
 > **S4 开工看 `docs/handoff/S4-handoff.md`**（S3 交接单 `S3-handoff.md` 同样保留作物证）。
 
-**当前状态**：`S6 已合入 main（07ca138），**未过 G6、无 g6 tag**` ｜ 最近更新 2026-12-10 ｜ 三类动作实现、账本 60 行；判据待 `s6_v2` 修；下一步看 `docs/handoff/S7-handoff.md`
+**当前状态**：`S6 已合入 main（07ca138），**未过 G6、无 g6 tag**` ｜ 最近更新 2026-12-10 ｜ 账本 **80 行**（本轮复核：proposed 21 / approved 20 / executed 19 / observed 13 / undone 7）；`conf/s6_v2.yaml` 已出（判据按 baseline 锚定）、等槽阻塞已修并有回归用例；**G6 仍待裁** ｜ 下一步看 `docs/adr/0008` 与 `docs/handoff/S7-handoff.md`
 
 ---
 
@@ -170,6 +170,12 @@
 - [x] 观察窗统计（处置前后对比）——四段整窗池化；`a-conc-s103` 故障 1171 → 处置 232（−80%）→ 撤销 1213
 - [x] undo 执行与验证 ——`a-conc-s103` 撤销回归 3.5%（容差 25%），且撤销后告警重新出现
 - [x] action ledger ——链完整：proposed→approved→executed→observed→undone
+- [x] **判据 v2**（G6 未过后）：`conf/s6_v2.yaml` + `agent/judge.py` + `_observe_v2`——锚从 fault 换成 baseline（D-40），撤销改「回到故障态 + 告警重现」（D-41），可复现改「两 seed 各过 + after 绝对差 ≤10%」；`s6_verify_judge` 36 项
+- [x] **等槽阻塞修复**（D-42）：`_collect` 在「空槽>0 且另一侧有活」时截断本批、余下退回 pending 队首；`s2_verify_batcher` 新增「一侧等槽时另一侧仍能发车」10 项；隔离关闭时行为逐字不变（accept 10/10 + 边界 PASS 复核）
+- [x] **只读复判工具**：`scripts/s6_rejudge.py`（永不提供 `--write`，因为复判不能写账本）
+- [x] **补落库诊断**：`a-arrival-p17/p32`、`a-len-p3/p4` 从没跑过 `s4_diagnose`（空表 ≠ 没告警），补跑 `--write`；事件判据改数**越线窗**（数事件头会把「一直在越线」读成「静默」）
+- [ ] **a-len 正式组**（`a-len-s101/s102`）——等槽修好之后才跑，且需先裁 G6；跑之前先测同 run 相邻窗的噪声底
+- [ ] **G6 裁决书**：按 v1 判据冻结为「不通过」三条理由，v2 只对新数据生效（不给历史翻案）
 
 > S6 第 4 步小结（12-10）：三次跑暴露三个时序问题，都修了，账本与数据的分界线逐次收紧——
 > ①撤销把 apply 标成 undone 后写不进 observed（s101 账本永久缺一行，留作物证）；
@@ -178,6 +184,21 @@
 > 最终口径：81 s 真撤销（config_changes 当场落），run 结束、请求落库后才按 observed→undone→observed 顺序补账本。
 > 第 5–6 步结果：conc 类动作全部达成；arrival 只做到两条 pilot（撤销判据结构性失效）；
 > isolate_long 未实现（详见 `docs/reports/S6-stage-report.md` §5/§7）。
+
+> S6 第 7 步小结（12-10，判据 v2）：用户拍板三件事——①先出 `s6_v2` 修判据、G6 按 v1 冻结为「不通过」；
+> ②`isolate_long` 走「等槽截断」而不是槽位分区；③可复现性改用「相对基线」。
+> 落地：`conf/s6_v2.yaml`（D-40~D-42，v1 一字未改）+ `agent/judge.py`（判据纯函数）+ `_observe_v2` +
+> `scripts/s6_verify_judge.py`（36 项）+ `scripts/s6_rejudge.py`（**只读**复判，永不提供 `--write`）+ ADR 0008。
+> **判据的锚从 fault 换成 baseline**：after 相对基线 −0.6%~+6.8%（四 run），撤销 2.86×~5.41× 全部同向；
+> 而 v1 的 fault 分母跨 run 差 2.4 倍，所以 v1 那两条判据的不稳是分母的锅，不是处置的锅。
+> 等槽阻塞按 (a) 修：`空槽>0 且另一侧有活 → 截断本批、余下退回 pending 队首`，隔离关闭时行为逐字不变
+> （`make accept` 10/10、`s2_check_boundary` PASS 已复核）。组批器自检 83→**93**。
+> **两个实现级发现**（比判据更值钱）：①事件判据必须数**越线窗**、不能数**事件头**——S4 的事件合并会把
+> 相邻窗并进同一条链，`a-len-p3` 处置段实测 2201/1349 ms 却"事件头 0"，那正好是「处置有效」的方向；
+> ②`a-arrival-*`/`a-len-*` 五个 run **从没跑过 diagnose**，incidents 是空表 → v1 的第二条撤销判据
+> 在它们上面不是"没成立"而是"没法判"，本轮补跑 `--write` 并把它写成 v2 的前置条件（缺数据记 `not_measured`）。
+> 验收：`make test` **261**（+36）、组批器 **93**、边界 PASS、`make accept a-conc-s103` 10/10。
+> **未做**：a-len 正式组仍未跑（要 GPU，且应先裁 G6）；同 run 相邻窗的噪声底仍未实测。
 
 ### S7 冻结与留出
 - [ ] `git tag freeze`
@@ -374,6 +395,7 @@ D:\AIOps\
 | 12-10 | S6 | **处置链跑通 + 判据出数 + 阶段报告（G6 待裁）**。`agent/{instruct,propose,gate,execute}` + `run.py::action_plan` 调度；三个自检 53 项，`make test` **225**。账本 **48 行**（proposed 12/approved 12/executed 11/observed 8/undone 5），**一条完整链** `a-conc-s103|apply`。四段实测：conc 两条 229/509→228 与 224/1171→232；arrival 两条 pilot 216~222/488~754→231。**处置后绝对 P95 落在 227.8–232.4（极差 2%）**，而降幅百分比不可复现（−55.3% vs −80.2%，24.9 pp > 预注册 20）。**三次跑踩了三次同一个边界**（①撤销把 apply 置终态后写不进 observed——s101 缺行留作物证；②81 s 时 requests 未落库——s102 aborted；③改用内存记录会漏掉在飞最慢请求、把 after 算好，方向恰好支持「处置有效」——否掉）。最终口径：81 s 真撤销、run 后按 observed→undone→observed 补账本。**arrival 撤销判据结构性失效**（29.8%/36.8%>25%：增长型故障的故障段不是稳态，3.5→3.2 反而更差）。**两处预注册缺陷**：undo.second「撤销后不再新发告警」与 D-37 自相矛盾（实测 w01 报→处置段静默→w05 又报）；arrival 基座沿用 2.67 rps 时 10 槽 w0 P95 已 638 ms（门槛 300）。**未交付**：`isolate_long` 与 a-len（改动会触碰 `_collect`/`_pending`/`_inflight` 三处共享状态，宁留缺口不硬改）。验收：`make accept` 5/5 全 10/10、`s2_check_boundary` 2/2。报告 `docs/reports/S6-stage-report.md` | **G6 部分达成**（可复现 FAIL、撤销 conc 成立/arrival 不成立） | — | 裁 G6 → S7 |
 | 12-10 | S6 | **第 5–6 步：三类动作全部实现；isolate_long 分流生效但效果为负**。`batcher.set_isolate_long`：**单循环内按类交替取队列**（不引入第二个并发提交者 → barrier 原子性由结构保证，不需提交锁），`POST /admin/isolate`，`execute.apply` 走它；组批器自检 **83 项**。**三次 pilot 两次是实现缺陷**：①两侧队列都空时主循环睡死在长队列 → 140/300 成功、70 still_queued；②`ReqRecord` 没有 `prompt_class`（类别是客户端概念，服务端只有 token 数）→ 隔离窗口 90 条全 500；③修完第三次 300/300 干净，但 **after 2141 vs 故障 797（+169%）**，撤销回归 77.6%。**查批内混装**：f-len 16 → a-len-p3 **8**（减半未清零），说明分流真在起作用，但**没有带来延迟改善**——「尾效应=批内混装」这个因果假设在本数据上未被支持。arrival 类的撤销判据结构性失效（29.8%/36.8% > 25%）。结论：G6 建议不通过（可复现 FAIL + 效果为负 + 判据缺陷）。 | **G6 建议不通过** | — | 裁 G6 / 出 s6_v2 / 进 S7 |
 | 12-10 | S6 | **合入 main，不打 tag**。`git merge --ff-only s6` → main `07ca138`（75 文件 / +6,172 行 / 25 个提交），**故意不打 `g6`**：门禁没过，tag 只给过关的阶段。三道未过理由（可复现 24.9pp>20、arrival 撤销 29.8/36.8>25、isolate_long 净负）+ 机制诊断都写进 `docs/reports/S6-stage-report.md`。新增 `docs/handoff/S7-handoff.md`：未解决清单（P0 判据修复 / P1 isolate_long 形态 / P2 数据缺口）、三件必须拍板、14 条陷阱（S6 新增「账本与数据的时间边界」「服务端没有 prompt_class」「等槽占住循环」）。一句话交接：**链路是通的，账本是干净的，判据是坏的，隔离是对的但实现方式错。**  | **G6 未过（已合入、无 tag）** | 无 | 新会话：先 `s6_v2` 修判据，再定 isolate_long 形态，然后 S7 |
+| 12-10 | S6 | **判据 v2 + 等槽阻塞修复（分支 `s6v2`，未跑 GPU、未合 main）**。接手先复验 **225/83/10-10** 全过，并独立重算四段 p95 与报告逐位吻合（227.8/232.4/230.6/231.2，极差 2%），账本复核 **80 行**（PLAN 里原来写的 60 行是旧数，已改）。三件事拍板：先出 `s6_v2`、等槽走截断、可复现改相对基线。落地 `conf/s6_v2.yaml`（D-40~D-42，**v1 一字未改**）+ `agent/judge.py`（判据纯函数，阈值进→数字进→结论出，无 I/O）+ `_observe_v2` + `s6_verify_judge`（**36**）+ `s6_rejudge.py`（只读，永不 `--write`）+ ADR 0008。核心：**fault 退出分母**——after 相对基线 −0.6%~+6.8%、撤销 2.86×~5.41× 全部同向；而 fault/base 跨 run 2.22×~5.22×，v1 两条判据的不稳是分母的锅。等槽按 (a) 修：`空槽>0 且另一侧有活 → 截断 + 余下退回 pending 队首`，**隔离关闭时行为逐字不变**（accept 10/10、`s2_check_boundary` PASS）。**两个实现级发现**：①事件判据不能数事件头——S4 合并会把相邻窗并进同一条链，`a-len-p3` 处置段 2201/1349 ms 却"头数 0"，方向恰好支持「处置有效」，改数**越线窗**并固化成反例用例；②`a-arrival`/`a-len` 五个 run 从没跑过 diagnose（空表≠没告警），补跑 `--write`，并把「必须先诊断」写成 v2 前置（缺数据记 `not_measured`，不许坍缩成 FAIL）。v2 复判（只读，作附录）：4 组正结果全 pass，`a-len` 两组**卡在效果而非撤销**（处置段 2 个越线窗、after 偏离基线 848%）。验收 `make test` **261**、组批器 **93**、边界 PASS | **G6 仍待裁** | 无 | 裁 G6（三级：v1 FAIL 冻结 / v2 只对新数据 / a-len 待跑）；随后 S7 |
 
 
 
