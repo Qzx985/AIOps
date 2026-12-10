@@ -113,6 +113,17 @@ class BarrierBatcher:
             raise ValueError(f"starvation_n 必须 ≥ 1：{starvation_n}")
         self.engine = engine
         self.admit_q = admit_q
+        # S6：长请求独立队列。默认关闭，开启后才分流（既有 run 的行为逐字不变）。
+        # 为什么不用"第二个并发提交者"：两个协程同时进 engine.add_batch 会让
+        # pause/resume 交错，两批混进同一个 step，G2 的"整批同时 prefill"当场失效。
+        # 这里改成一个循环内**按类交替取队列**，提交者始终只有一个 —— 原子性由结构保证。
+        self.admit_q_long: asyncio.Queue = asyncio.Queue()
+        self._pending_long: deque = deque()
+        self.isolate_long_on = False
+        self.long_max_num_seqs = 0
+        self._inflight_long = 0
+        self._long_tasks: set[asyncio.Task] = set()
+        self._last_was_long = False
         self.max_num_seqs = max_num_seqs
         self.spawn = spawn
         self.policy = policy
@@ -195,6 +206,49 @@ class BarrierBatcher:
                 "noop": True,
                 "note": f"policy={self.policy} 不读 token_budget，本次变更下游零影响"}
 
+    def set_isolate_long(self, on: bool, long_max_num_seqs: int | None = None) -> dict:
+        """长请求独立排队/独立组批的开关（S6 第三类动作）。
+
+        语义：开的瞬间起，长请求进 `admit_q_long`，只在**长侧**组批；
+        短请求继续走原队列，两个类别的批永不混装 —— 这正是"尾效应"故障的解药
+        （短请求不再排在一批长 prefill 后面）。
+
+        **没有引入第二个提交者**：主循环一次只从一侧取，`engine.add_batch` 仍然串行，
+        所以 pause/resume 不会交错，G2 的"整批进同一 step"由结构保证，不需要锁。
+
+        边界：`budget` 策略下长请求本来就有老化置顶，隔离会让预算按类切开，
+        语义变化太大，先拒掉；`passthrough` 没有组批概念，也拒。
+        """
+        if self.policy == "passthrough":
+            raise ValueError("passthrough 没有组批概念，不能隔离长请求")
+        if self.policy == "budget":
+            raise ValueError(
+                "budget 策略下长请求已有老化置顶，按类隔离会让预算切片语义变化过大；"
+                "本动作只在 fcfs 上开放")
+        old = {"on": self.isolate_long_on, "long_max_num_seqs": self.long_max_num_seqs}
+        if on:
+            n = int(long_max_num_seqs or 0)
+            if n < 1:
+                raise ValueError(f"隔离长请求必须给 long_max_num_seqs >= 1：{long_max_num_seqs}")
+            if n > self.max_num_seqs:
+                raise ValueError(
+                    f"long_max_num_seqs={n} 超过总并发上限 {self.max_num_seqs}："
+                    f"长侧独占的槽数不可能多于总数")
+            self.isolate_long_on = True
+            self.long_max_num_seqs = n
+        else:
+            self.isolate_long_on = False
+            # 关闭时把长队列里积压的请求**并回主队列**（尾部追加，保持 FIFO 先后）
+            while not self.admit_q_long.empty():
+                self.admit_q.put_nowait(self.admit_q_long.get_nowait())
+            self._pending.extend(self._pending_long)
+            self._pending_long.clear()
+        return {"key": "isolate_long", "old": old["on"], "new": bool(on),
+                "old_long_max_num_seqs": old["long_max_num_seqs"],
+                "new_long_max_num_seqs": self.long_max_num_seqs,
+                "inflight_long_now": self._inflight_long,
+                "note": ("长请求转独立队列并独立组批" if on else "长请求并回主队列")}
+
     # ---------------------------------------------------------------- 主循环
     async def run(self) -> None:
         while True:
@@ -202,15 +256,40 @@ class BarrierBatcher:
                 # 只取一条：若走 _collect 会一次拿走最多 15 条，而这里只提交第一条，
                 # 其余就被静默吞掉了（自检 t_passthrough 抓到的就是这个）。
                 await self._submit_passthrough(await self.admit_q.get())
-            else:
-                batch = await self._collect()
-                if batch:
-                    await self._submit_barrier(batch)
+                continue
+            q, pending, long_side = self._pick_source()
+            batch = await self._collect(q, pending, long_side)
+            if batch:
+                await self._submit_barrier(batch, long_side=long_side)
+
+    def _pick_source(self) -> tuple[asyncio.Queue, deque, bool]:
+        """选这一批从哪个队列取：隔离关闭时永远取短队列（= 旧行为）。
+
+        隔离打开时**按类交替**（上一批 long 就优先 short），并在被选一侧为空、
+        另一侧有货时换边。交替而不是"谁多给谁"：后者在长请求持续到达时会把
+        短请求按在地上，那是另一种饿死（S2 的冻结策略就是被这件事否掉的）。
+
+        长请求在飞数到达 `long_max_num_seqs` 时一律让给短请求 —— 这是隔离的
+        全部意义：短请求不再排在一批长 prefill 后面。
+        """
+        if not self.isolate_long_on:
+            return self.admit_q, self._pending, False
+
+        long_ready = bool(self._pending_long) or not self.admit_q_long.empty()
+        short_ready = bool(self._pending) or not self.admit_q.empty()
+        if self._inflight_long >= self.long_max_num_seqs:
+            long_ready = False
+        take_long = (not self._last_was_long and long_ready) or not short_ready
+        if take_long:
+            return self.admit_q_long, self._pending_long, True
+        return self.admit_q, self._pending, False
 
     def free_slots(self) -> int:
         return max(0, self.max_num_seqs - self._inflight_n)
 
-    async def _collect(self) -> list[Any]:
+    async def _collect(self, q: asyncio.Queue | None = None,
+                       pending: deque | None = None,
+                       long_side: bool = False) -> list[Any]:
         """等空槽 → 组候选池 → 按策略装箱，返回**本批成员**。
 
         候选池的来源顺序有讲究：
@@ -237,15 +316,17 @@ class BarrierBatcher:
         也要等 8 个槽，每轮白等 5.6 个，两版容量都塌到 2.92 rps。等槽数必须等于**本批实际
         用到的槽数**，否则等槽本身就成了容量瓶颈，跟策略无关了。
         """
+        q = self.admit_q if q is None else q
+        pending = self._pending if pending is None else pending
         if self.batch_target <= 1:
-            return await self._collect_free_slot()
+            return await self._collect_free_slot(q, pending)
 
         # S3 攒批：先收候选 → 装箱 → 等"本批条数"个空槽 → 提交
         target = self.batch_target
-        cands = await self._gather_candidates(target)
+        cands = await self._gather_candidates(target, q, pending)
         chosen, left, info = self._pack(cands, target)
         # 退回队列的保持原顺序，下次仍按 FIFO 先试
-        self._pending.extend(left)
+        pending.extend(left)
         self._last_pack = info
         if not chosen:
             return []
@@ -256,31 +337,37 @@ class BarrierBatcher:
             await self._slot_free.wait()
         return chosen
 
-    async def _collect_free_slot(self) -> list[Any]:
+    async def _collect_free_slot(self, q: asyncio.Queue | None = None,
+                                pending: deque | None = None) -> list[Any]:
         """S2 原路径：有空槽就发，批大小 = 那一刻的空槽数。batch_target=1 时走这里。"""
+        q = self.admit_q if q is None else q
+        pending = self._pending if pending is None else pending
         while self.free_slots() <= 0:
             self._slot_free.clear()
             await self._slot_free.wait()
         limit = self.free_slots()
 
-        cands = await self._gather_candidates(limit)
+        cands = await self._gather_candidates(limit, q, pending)
         chosen, left, info = self._pack(cands, limit)
-        self._pending.extend(left)
+        pending.extend(left)
         self._last_pack = info
         return chosen
 
-    async def _gather_candidates(self, limit: int) -> list[tuple[Any, int]]:
-        """凑候选池：`_pending` 先出，再按 `max_wait` 从准入队列补到 limit 为止。"""
+    async def _gather_candidates(self, limit: int, q: asyncio.Queue | None = None,
+                                 pending: deque | None = None) -> list[tuple[Any, int]]:
+        """凑候选池：`pending` 先出，再按 `max_wait` 从该侧的准入队列补到 limit 为止。"""
+        q = self.admit_q if q is None else q
+        pending = self._pending if pending is None else pending
         cands: list[tuple[Any, int]] = []
-        while self._pending and len(cands) < limit:
-            cands.append(self._pending.popleft())
+        while pending and len(cands) < limit:
+            cands.append(pending.popleft())
         if not cands:
-            cands.append((await self.admit_q.get(), 0))
+            cands.append((await q.get(), 0))
 
         if self.max_wait_ms <= 0:
             while len(cands) < limit:
                 try:
-                    cands.append((self.admit_q.get_nowait(), 0))
+                    cands.append((q.get_nowait(), 0))
                 except asyncio.QueueEmpty:
                     break
         else:
@@ -289,7 +376,7 @@ class BarrierBatcher:
             deadline = time.monotonic() + self.max_wait_ms / 1000.0
             while len(cands) < limit:
                 try:
-                    cands.append((self.admit_q.get_nowait(), 0))
+                    cands.append((q.get_nowait(), 0))
                     continue
                 except asyncio.QueueEmpty:
                     pass
@@ -297,7 +384,7 @@ class BarrierBatcher:
                 if remain <= 0:
                     break
                 try:
-                    cands.append((await asyncio.wait_for(self.admit_q.get(), timeout=remain), 0))
+                    cands.append((await asyncio.wait_for(q.get(), timeout=remain), 0))
                 except asyncio.TimeoutError:
                     break
         return cands
@@ -353,7 +440,7 @@ class BarrierBatcher:
         }
 
     # ---------------------------------------------------------------- 提交
-    async def _submit_barrier(self, batch: Sequence[Any]) -> None:
+    async def _submit_barrier(self, batch: Sequence[Any], *, long_side: bool = False) -> None:
         formed_ns = now_ns()
         batch_id = self._next_id()
         for rec in batch:
@@ -373,14 +460,24 @@ class BarrierBatcher:
         # 自由槽位派发：不在这里等整批跑完，否则就退回串行了。
         # 在飞数按"条"记（一个请求一个 task），批完成一条就还一个槽。
         self._inflight_n += len(batch)
+        if long_side:
+            self._inflight_long += len(batch)
+            self._last_was_long = True
+        else:
+            self._last_was_long = False
         for rec, col in zip(batch, collectors):
             task = asyncio.create_task(self.spawn(rec, col))
             self._inflight.add(task)
+            if long_side:
+                self._long_tasks.add(task)
             task.add_done_callback(self._on_task_done)
 
     def _on_task_done(self, task: asyncio.Task) -> None:
         self._inflight.discard(task)
         self._inflight_n = max(0, self._inflight_n - 1)
+        if task in self._long_tasks:
+            self._long_tasks.discard(task)
+            self._inflight_long = max(0, self._inflight_long - 1)
         if self.free_slots() > 0:
             self._slot_free.set()
 

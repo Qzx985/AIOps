@@ -602,6 +602,50 @@ async def t_hot_limit() -> None:
         check("budget 臂热改 token_budget 被拒（对它是真参数）", True, str(e)[:50])
     check("被拒后 budget 臂的预算没被改动（不许改一半）", bb.token_budget == 2048)
 
+    # S6：长请求隔离（ADR 0007 §6）。三件事各自都能坏，且都是安静地坏。
+    bi = BarrierBatcher(engine=FakeEngine(), admit_q=asyncio.Queue(),
+                        max_num_seqs=15, spawn=lambda r, c: asyncio.sleep(0),
+                        batch_target=1, log=lambda *_: None)
+    r = bi.set_isolate_long(True, 3)
+    check("开启隔离：开关与长侧上限都生效",
+          bi.isolate_long_on is True and bi.long_max_num_seqs == 3 and r["new"] is True,
+          f"long_max={r['new_long_max_num_seqs']}")
+
+    try:
+        bi.set_isolate_long(True, 99)
+        check("长侧上限超过总并发上限被拒", False)
+    except ValueError as e:
+        check("长侧上限超过总并发上限被拒", True, str(e)[:60])
+    check("被拒后没有改一半（仍是 3）", bi.long_max_num_seqs == 3)
+
+    # 交替取源：上一批 long 之后必须优先 short，否则短请求会被长请求按住
+    bi._last_was_long = True
+    bi.admit_q_long.put_nowait(make_recs(1)[0])
+    bi.admit_q.put_nowait(make_recs(1)[0])
+    q_sel, pend_sel, is_long = bi._pick_source()
+    check("交替取源：上一批是 long，这一批优先 short",
+          is_long is False and q_sel is bi.admit_q)
+
+    bi._last_was_long = False
+    q_sel, pend_sel, is_long = bi._pick_source()
+    check("交替取源：该长侧时取长队列", is_long is True and q_sel is bi.admit_q_long)
+
+    bi._inflight_long = 3
+    q_sel, _, is_long = bi._pick_source()
+    check("长侧在飞达到上限时让位给短请求", is_long is False,
+          "隔离的意义就是短请求不再排在长 prefill 后面")
+    bi._inflight_long = 0
+
+    # 关闭时积压并回主队列（不能丢）。注意前面几步已经往两个队列里各塞过记录，
+    # 所以这里按实际条数算，不写死 +1（第一次就是写死了才红）。
+    bi.admit_q_long.put_nowait(make_recs(1)[0])
+    before_q, n_long = bi.admit_q.qsize(), bi.admit_q_long.qsize()
+    bi.set_isolate_long(False)
+    check("关闭隔离：长队列积压并回主队列且不丢",
+          n_long > 0 and bi.admit_q.qsize() == before_q + n_long
+          and bi.admit_q_long.empty() and bi.isolate_long_on is False,
+          f"主队列 {before_q}+{n_long} → {bi.admit_q.qsize()}")
+
     # 收紧之后，空槽数要按新上限算（在飞 10 条时已无空槽）
     b._inflight_n = 10
     check("收紧后空槽按新上限算（在飞 10 > 上限 8 → 0 槽）", b.free_slots() == 0,

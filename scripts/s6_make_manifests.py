@@ -68,6 +68,7 @@ CLASSES = {
     "len": {
         "phases": [(0.0, BASE_RATE), (ONSET_S, BASE_RATE)],
         "changes": [],
+        "long_ratio": 0.5,      # mixed 相位按它抽长请求；0.0 会得到"混合但没有长请求"
         "base_slots": 15,
         "fault_desc": "第 21 s 起输入从纯短切成长短混合",
         "action_type": "isolate_long",
@@ -137,7 +138,7 @@ def write(run_id: str, seed: int, name: str, cls: dict, dry: bool,
         f"  duration_s: {DURATION_S:g}\n"
         "  max_tokens: 64\n"
         "  max_in_flight: 512\n"
-        "  long_ratio: 0.0\n"
+        f"  long_ratio: {cls.get('long_ratio', 0.0):g}\n"
         f"  discard_start_s: {DISCARD_S:g}\n"
         "  phases:\n"
         f"{phases_block(cls['phases'], mix_switch=(name == 'len'))}\n"

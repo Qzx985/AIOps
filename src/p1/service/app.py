@@ -329,6 +329,37 @@ def build_app(config_path: str | None = None,
               , flush=True)
         return JSONResponse({**result, "applied_ns": applied_ns})
 
+    @app.post("/admin/isolate")
+    async def admin_isolate(request: Request) -> JSONResponse:
+        """开关长请求隔离（S6 的 `isolate_long`，ADR 0007 §6）。
+
+        与 /admin/limit 同一个总开关（`--admin-limit`）：不跑处置实验时这个入口不该存在。
+        与 /admin/limit 分开是因为它改的不是容量，而是**调度路径**：
+        两类请求从此各自组批，短请求不再排在一批长 prefill 后面。
+        """
+        if not getattr(app.state, "admin_limit_enabled", False):
+            return JSONResponse(
+                {"error": "admin/isolate 未启用（服务需以 --admin-limit 启动）"},
+                status_code=403)
+        batcher = getattr(app.state, "batcher", None)
+        if batcher is None:
+            return JSONResponse({"error": "batcher not ready"}, status_code=503)
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            return JSONResponse({"error": "body must be JSON"}, status_code=400)
+        if "on" not in body:
+            return JSONResponse({"error": "缺 on（true/false）"}, status_code=400)
+        try:
+            result = batcher.set_isolate_long(
+                bool(body["on"]), body.get("long_max_num_seqs"))
+        except ValueError as e:
+            return JSONResponse({"error": str(e)}, status_code=409)
+        applied_ns = now_ns()
+        print(f"[admin] isolate_long {result['old']} -> {result['new']} "
+              f"(long_max={result['new_long_max_num_seqs']})", flush=True)
+        return JSONResponse({**result, "applied_ns": applied_ns})
+
     @app.post("/generate")
     async def generate(request: Request) -> Any:
         # 越早打 arrived 越好：这里在解析 body 之前
@@ -361,7 +392,13 @@ def build_app(config_path: str | None = None,
         rec.prompt_ids, rec.tokenize_ms = engine.tokenize(prompt)
         rec.prompt_tokens = len(rec.prompt_ids)
         rec.enqueued_ns = now_ns()
-        app.state.admit_q.put_nowait(rec)
+        bt = getattr(app.state, "batcher", None)
+        if (bt is not None and bt.isolate_long_on
+                and rec.prompt_class == "long"):
+            # 隔离开启时长请求走独立队列（S6 的第三类动作）。
+            bt.admit_q_long.put_nowait(rec)
+        else:
+            app.state.admit_q.put_nowait(rec)
 
         async def sse():
             yield f"data: {json.dumps(rec.header(), ensure_ascii=False)}\n\n"

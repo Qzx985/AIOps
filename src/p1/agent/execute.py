@@ -66,21 +66,27 @@ def apply(store: Any, action_id: str, base_url: str, *, run_id: str,
     if not key or to_val is None:
         raise RuntimeError(f"{action_id}: 提案里缺 config_key / to，拒绝执行")
 
-    body = {key: to_val}
     if key == "isolate_long":
-        # 本阶段还没实现独立队列（step 6），显式失败而不是假装改过
-        raise RuntimeError(
-            f"{action_id}: isolate_long 的运行时入口尚未实现（S6 第 6 步）；"
-            f"这次执行必须失败并留痕，不许静默当成生效")
+        # 撤销 = 并回主队列，不是"再隔离一次"
+        is_undo = bool(params.get("undo_of"))
+        body = {"on": not is_undo, "long_max_num_seqs": to_val}
+        url = f"{base_url}/admin/isolate"
+    else:
+        body = {key: to_val}
+        url = f"{base_url}/admin/limit"
 
     try:
-        r = httpx.post(f"{base_url}/admin/limit", json=body, timeout=10.0)
+        r = httpx.post(url, json=body, timeout=10.0)
     except httpx.HTTPError as e:
         raise RuntimeError(f"{action_id}: 变更请求失败：{e}") from e
     if r.status_code != 200:
         raise RuntimeError(f"{action_id}: 服务拒绝变更（HTTP {r.status_code}）：{r.text[:200]}")
     resp = r.json()
     applied_ns = int(resp.get("applied_ns") or 0)
+    if key == "isolate_long":
+        # 隔离的"旧/新值"是开关状态；写进 config_changes 才能事后对上
+        resp.setdefault("old", "false" if not is_undo else "true")
+        resp.setdefault("new", "true" if not is_undo else "false")
     if applied_ns <= 0:
         raise RuntimeError(f"{action_id}: 服务未返回 applied_ns，无法记录生效时刻")
 
