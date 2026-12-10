@@ -1,0 +1,207 @@
+# conf/s6.yaml — S6 处置与撤销的预注册（AGENT.md B.10 / B.15）
+#
+# 规则：本文件必须在**跑任何 a-* 数据、写任何 actions 行之前** commit。
+# 之后只允许新增版本（s6_v2.yaml），不许原地修改。
+#
+# 这份文件定死五件事，都在看数据之前：
+#   1. 处置实验的时段结构（单 run 四段）与观察窗
+#   2. "同批请求"的操作化定义（G6 的原话在这里转义）
+#   3. 处置效果与撤销回归的判据和容差
+#   4. 三类动作的定义（含 arrival 组为什么必须换基座）
+#   5. 账本语义与"未批准不许执行"的执行方式
+
+version: 1
+created_at: "2026-12-10"
+preregistered: true
+phase: S6
+supersedes: null
+
+provenance:
+  decisions_from: "S6 交接单 §5 的四件事，2026-12-10 由用户拍板（见 decisions）"
+  constants_from:
+    - "docs/reports/S5-stage-report.md §4.4（同配置同 seed 两次跑差 52.4%、conc 跨 seed 3.7×）"
+    - "docs/reports/S5-stage-report.md §4.3（3 条 primary_cause 为 NULL 的诊断）"
+    - "PLAN.md §7（指标口径）；conf/slo_v3.yaml（阈值，未改）"
+  no_per_run_tuning: true
+
+# ============================================================================
+# §1 四件事的拍板
+# ============================================================================
+
+decisions:
+  q1_timeline: single_run_four_segments
+  q1_reason: |
+    一个 run 内四段：正常基线 → 故障 → 处置 → 撤销。理由不是省 run，是**噪声**：
+    S5 量到同一份 manifest、同一个 seed 跑两次，故障段池化 P95 相差 52.4%
+    （640.3 vs 374.5）。跨 run 比"处置前后"，效果会被 run 间方差埋掉；
+    同一进程、同一序列前缀的 before/after 才只差"处置"这一个变量。
+    对价：an run 变成 111 s（原来 90 s），且 `duration_s=111` 只适用于处置组，
+    不回头改 S3 主实验矩阵的 90 s。
+
+  q2_same_batch: same_run_same_class_windows
+  q2_reason: |
+    G6 的原话是"同批请求前后 P95 对比"，但**一个批是原子的，批内没有前后**。
+    唯一物理上成立的转义：同一个 run 内、同一 `prompt_class`、
+    处置前窗口集 vs 处置后窗口集的请求合池。报告必须写出这个转义，
+    不许含糊地说"同批"。
+
+  q3_undo_tolerance_pct: 25
+  q3_reason: |
+    不沿用混叠的 10%：S5 已证明该量级在 run 间方差下不可达（同配置同 seed 差 52%）。
+    25% 是"能分辨'回到原水平'与'没回'"的量级，不是精确到百分点。
+    第二判据是硬的：撤销后**不再新发告警事件**（事件头数不增），避免"数值碰巧回落"冒充可回。
+
+  q4_isolate_long: implement_all_three
+  q4_reason: |
+    PLAN §5 列了三类，砍掉要写理由。但 isolate_long 是唯一改调度路径的动作，
+    门槛先立：**先给 `engine.add_batch` 加提交锁**（现在 pause/resume 没有全局锁，
+    两路并发提交会让"整批进同一 step"失效，G2 的边界性质当场破），
+    再用 `s2_check_boundary` 证明没破，才允许动真负载。
+
+# ============================================================================
+# §2 时段结构（窗口边界与段边界对齐，避免"半个窗算谁的"）
+# ============================================================================
+
+timeline:
+  duration_s: 111          # 6 + 7×15 = 111：7 个整窗，**没有残窗**
+  discard_start_s: 6
+  window_s: 15             # 仍用 slo_v3 的检测口径，S6 不重定义窗口
+  segments:
+    baseline: [0]          # w0 = [6,21)   正常基线
+    fault: [1, 2]          # w1,w2 = [21,51) 故障段（onset 在 w1 起点）
+    after: [3, 4]          # w3,w4 = [51,81) 处置后
+    undo: [5, 6]           # w5,w6 = [81,111) 撤销后
+  onset_s: 21
+  action_at_s: 51
+  undo_at_s: 81
+  why_aligned: |
+    段边界刻意落在窗口边界上：`floor(21/15)` 这类"半窗归属"一旦出现，
+    "处置前/后"就各有半个窗，而半个窗的 p95 与整窗不可比（S4 的残窗规则同一条理由）。
+    现在 fault=[w1,w2]、after=[w3,w4]、undo=[w5,w6] 都是整窗。
+
+# ============================================================================
+# §3 判据
+# ============================================================================
+
+judgement:
+  metric: short.ttft_ms.p95
+  pooling: 段内整窗请求合并成一个样本集算一个 p95（与 S5 的混叠口径一致）
+  effect:
+    rule: "p95(after) <= p95(fault) × (1 − effect_min_pct/100)"
+    effect_min_pct: 15
+    not_measured_if_below: "低于 15% 记为「测不出效果」，不许解释成「处置无效」——
+      两者都不是结论，区别在有没有超过噪声"
+  undo:
+    rule: "|p95(undo) − p95(fault)| / mean ≤ undo_tolerance_pct/100"
+    tolerance_pct: 25
+    second: "撤销后不再新发 incident（该 run 的事件头数在 undo 之后不增）"
+    meaning: |
+      "指标可回"指回到**处置前**的水平（本实验里处置前=故障态），不是回到正常。
+      撤销是"放弃这次处置"，成功标志是系统回到动手之前的样子。
+      这一点容易被读反，报告要显式写。
+  reproducibility:
+    rule: "同一动作类别的两个 seed（101/102），效果方向一致，且 |Δp95| 相差 ≤ 20 个百分点"
+    note: |
+      这是 G6"可复现"的可操作版本。注意它比"两次数值一样"宽松得多——
+      S5 已证明同配置同 seed 都能差 52%，要求数值一致等于要求不可能的事。
+
+# ============================================================================
+# §4 三类动作
+# ============================================================================
+
+actions:
+  restore_config:
+    class: a-conc
+    fault: "max_num_seqs 15→8 @21 s（服务侧并发上限下调）"
+    action: "把 max_num_seqs 调回 15 @51 s"
+    undo: "调回 8 @81 s（回到动手之前的状态）"
+    why: "故障维度与处置维度完全对齐，单因子"
+  resize_capacity:
+    class: a-arrival
+    fault: "到达率阶跃 @21 s"
+    action: "max_num_seqs 上调 @51 s"
+    undo: "调回原值 @81 s"
+    base_slots: 10
+    why_base_not_15: |
+      **基座 15 没有向上余量**：引擎 `--max-num-seqs=15`，服务侧上限已经顶到引擎上限，
+      "调容量"无处可调。所以 arrival 组的基座取 10，给处置留 5 个槽的方向；
+      故障定义仍是"到达率阶跃"（单因子），变的是基座而不是故障维度。
+      代价：本组数字**不能**与 f-arrival / c-burst 直接比（基座不同），报告要写明。
+    pilot_gate: |
+      pilot 必须同时证明三件事，否则这组设计不成立：
+      ① 基座（10 槽 @2.67 rps）的 short p95 < 300 ms（给 350 阈值留余量）；
+      ② 阶跃后 P95 > 350 ms（故障确实成立）；
+      ③ 处置后 P95 回落到低于故障段的 85%（否则"调容量"没解决问题）。
+      X 的取值由 pilot 定，扫描区间 [4.0, 6.0)。
+  isolate_long:
+    class: a-len
+    fault: "prompt_mix short→mixed @21 s（长请求占 50%）"
+    action: "长请求转独立 admit 队列 + 独立组批 @51 s"
+    undo: "并回单队列 @81 s"
+    base_slots: 15
+    semantics: |
+      只把 long 请求分流，不改 barrier 机制、不改 short 队列的上限。
+      长请求的独立上限由 pilot 定（区间 [2, 4]），预注册在 manifest 之外的
+      `action_params` 里（见 §5）。
+    risk: |
+      两路并发提交必须串行化，否则 pause/resume 交错会让两批混进同一个 step，
+      G2 的"整批同时 prefill"失效。实现前先加 `asyncio.Lock` 并用
+      `s2_check_boundary` 复核（边界 PASS 才允许跑正式数据）。
+
+# ============================================================================
+# §5 账本语义与"未批准不许执行"
+# ============================================================================
+
+ledger:
+  rows_per_action: 5        # proposed → approved → executed → observed → undone
+  seq_rule: "同一 action_id 的 seq 从 0 连续递增；当前状态 = seq 最大的那一行"
+  actor_rule: "proposed 写 agent:<name>；approved 必须写 human:<name>（schema CHECK 强制 actor 非空）"
+  no_auto_approve: |
+    脚本自己 approve = 违反 C 红线（"处置动作未经人工 approve 直接执行"即作废）。
+    approve 必须是一条独立命令、由人触发，且 actor 里能看出是谁。
+  execution_gate: |
+    **执行前必须从账本读到 approved**：`SELECT status FROM actions WHERE action_id=?
+    ORDER BY seq DESC LIMIT 1` 必须是 `approved`，否则
+    ① 不执行，② 写一行 `failed`，③ 整个 run 拒绝开跑。
+    这条要能被负向测试抓住：构造一个只有 proposed 的 action，run 必须起不来。
+    理由：把"人工闸门"做成绩效提醒（提示一下就继续）等于没有闸门；
+    只有让它在代码里成为**前置条件**，C 红线才是可执行的。
+  refused_when_primary_null: |
+    `diagnoses.primary_cause IS NULL` 时**一律不生成提案**（不知道该修什么就不要动手）。
+    S5 留了 3 条 NULL 诊断（f-conc-s102 w4 ×2、f-len-s102 w0 ×1），
+    它们是这条规则的现成测试素材。
+
+action_params:               # pilot 定档后写进 manifest / action 行，随预注册物证一起 commit
+  isolate_long:
+    long_max_num_seqs: null  # pilot 定，区间 [2,4]
+  resize_capacity:
+    to_max_num_seqs: 15
+  restore_config:
+    to_max_num_seqs: 15
+
+# ============================================================================
+# §6 评估协议
+# ============================================================================
+
+evaluation:
+  unit: action_id
+  runs: "a-{conc|arrival|len}-s{101,102}，共 6 组（3 类 × 2 seed，用于可复现性）"
+  report:
+    - "每组的四段 p95（baseline / fault / after / undo）+ n"
+    - "效果：p95(after) vs p95(fault) 的百分点差，是否过 15%"
+    - "撤销回归：|p95(undo) − p95(fault)|/mean，是否 ≤ 25%，且 undo 后事件头是否增加"
+    - "可复现：两个 seed 的方向与幅度是否一致（≤20 个百分点）"
+  exclude:
+    - "pilot（探索性，不构成实验数据）"
+    - "任何段内样本 < 20 的窗（判不了，同 slo_v3 的 min_samples）"
+
+# ============================================================================
+# §7 已知限制（先声明）
+# ============================================================================
+
+known_limits:
+  - "error_rate 维度缺失（S5 的 15 组零失败）→ '处置避免了丢弃'这类收益无法证明，只能证明延迟维度。"
+  - "段内单 run 的噪声底没有单独量过；15% 的效果门槛来自 S5 的跨 run 52% 与'同 run 显然更小'的推断，不是实测。pilot 要顺手量一下同 run 内相邻窗的抖动。"
+  - "a-arrival 的基座是 10 槽，与 f-arrival / c-burst 不可比（基座不同），报告不许并表。"
+  - "isolate_long 改的是调度路径，G2 的边界性质必须在加锁后重新验证；验不过就退回两类动作并记 gap。"
+  - "撤销的语义是'回到处置前（=故障态）'，不是'回到正常'；报告要显式写，否则会读反。"
