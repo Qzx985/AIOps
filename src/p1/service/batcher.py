@@ -279,7 +279,10 @@ class BarrierBatcher:
         short_ready = bool(self._pending) or not self.admit_q.empty()
         if self._inflight_long >= self.long_max_num_seqs:
             long_ready = False
-        take_long = (not self._last_was_long and long_ready) or not short_ready
+        # 两侧都空时**必须**选短队列：选长队列会把主循环睡死在长侧，
+        # 短请求到了也没人取（a-len-p 第一次跑就是这样把系统卡住的：
+        # 140 成功 / 90 rejected / 70 still_queued）。
+        take_long = long_ready and (not self._last_was_long or not short_ready)
         if take_long:
             return self.admit_q_long, self._pending_long, True
         return self.admit_q, self._pending, False
@@ -362,7 +365,15 @@ class BarrierBatcher:
         while pending and len(cands) < limit:
             cands.append(pending.popleft())
         if not cands:
-            cands.append((await q.get(), 0))
+            if self.isolate_long_on:
+                # 隔离时不许无条件 await：那一侧可能整段时间都没有该类请求，
+                # 而另一侧正在积压。短超时轮询让主循环每 50 ms 回去重新选源。
+                try:
+                    cands.append((await asyncio.wait_for(q.get(), 0.05), 0))
+                except asyncio.TimeoutError:
+                    return []
+            else:
+                cands.append((await q.get(), 0))
 
         if self.max_wait_ms <= 0:
             while len(cands) < limit:

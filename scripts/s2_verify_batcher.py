@@ -636,6 +636,15 @@ async def t_hot_limit() -> None:
           "隔离的意义就是短请求不再排在长 prefill 后面")
     bi._inflight_long = 0
 
+    # 两侧都空时必须选短队列：选长侧会把主循环睡死，短请求到了也没人取
+    # （a-len-p 第一次跑就是这样卡住的：140 成功 / 90 rejected / 70 still_queued）
+    empty = BarrierBatcher(engine=FakeEngine(), admit_q=asyncio.Queue(),
+                           max_num_seqs=15, spawn=lambda r, c: asyncio.sleep(0),
+                           batch_target=1, log=lambda *_: None)
+    empty.set_isolate_long(True, 3)
+    q_sel, _, is_long = empty._pick_source()
+    check("两侧都空时选短队列（不许睡死在长侧）", is_long is False and q_sel is empty.admit_q)
+
     # 关闭时积压并回主队列（不能丢）。注意前面几步已经往两个队列里各塞过记录，
     # 所以这里按实际条数算，不写死 +1（第一次就是写死了才红）。
     bi.admit_q_long.put_nowait(make_recs(1)[0])
