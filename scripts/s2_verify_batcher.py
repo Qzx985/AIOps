@@ -566,6 +566,42 @@ async def t_hot_limit() -> None:
     except ValueError as e:
         check("上限 0 被拒", True, str(e)[:40])
 
+    # S5：token_budget 在 fcfs 臂上必须可证明为 no-op，在 budget 臂上必须被拒
+    # （ADR 0006 D-34；conf/s5.yaml::unrelated_change.guard）
+    bf = BarrierBatcher(engine=FakeEngine(), admit_q=asyncio.Queue(), max_num_seqs=15,
+                        spawn=lambda r, c: asyncio.sleep(0), batch_target=8,
+                        token_budget=16384, log=lambda *_: None)
+    rf = bf.set_token_budget(1536)
+    check("fcfs 臂热改 token_budget：值变了、且标 noop",
+          bf.token_budget == 1536 and rf["noop"] is True and rf["old"] == 16384,
+          f"old={rf['old']} new={rf['new']} read_by={rf['read_by_policy']}")
+
+    qq: asyncio.Queue = asyncio.Queue()
+    for rec in make_recs(6):
+        qq.put_nowait(rec)
+    bfc = BarrierBatcher(engine=FakeEngine(), admit_q=qq, max_num_seqs=15,
+                         spawn=lambda r, c: asyncio.sleep(0), batch_target=1,
+                         token_budget=2048, log=lambda *_: None)
+    before = [rec.request_id for rec in await asyncio.wait_for(bfc._collect(), 0.5)]
+    bfc.set_token_budget(512)
+    qq2: asyncio.Queue = asyncio.Queue()
+    for rec in make_recs(6):
+        qq2.put_nowait(rec)
+    bfc.admit_q = qq2
+    after = [rec.request_id for rec in await asyncio.wait_for(bfc._collect(), 0.5)]
+    check("改 token_budget 后 fcfs 取批结果逐条不变（no-op 是可验证的）",
+          before == after, f"{len(before)} 条 → {len(after)} 条")
+
+    bb = BarrierBatcher(engine=FakeEngine(), admit_q=asyncio.Queue(), max_num_seqs=15,
+                        spawn=lambda r, c: asyncio.sleep(0), batch_target=1,
+                        policy="budget", token_budget=2048, log=lambda *_: None)
+    try:
+        bb.set_token_budget(512)
+        check("budget 臂热改 token_budget 被拒（对它是真参数）", False)
+    except ValueError as e:
+        check("budget 臂热改 token_budget 被拒（对它是真参数）", True, str(e)[:50])
+    check("被拒后 budget 臂的预算没被改动（不许改一半）", bb.token_budget == 2048)
+
     # 收紧之后，空槽数要按新上限算（在飞 10 条时已无空槽）
     b._inflight_n = 10
     check("收紧后空槽按新上限算（在飞 10 > 上限 8 → 0 槽）", b.free_slots() == 0,

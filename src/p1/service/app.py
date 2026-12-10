@@ -295,21 +295,38 @@ def build_app(config_path: str | None = None,
             body = await request.json()
         except Exception:  # noqa: BLE001
             return JSONResponse({"error": "body must be JSON"}, status_code=400)
-        if "max_num_seqs" not in body:
-            return JSONResponse({"error": "缺 max_num_seqs"}, status_code=400)
+        if not any(k in body for k in ("max_num_seqs", "token_budget")):
+            return JSONResponse({"error": "缺 max_num_seqs 或 token_budget"}, status_code=400)
+        keys = [k for k in ("max_num_seqs", "token_budget") if k in body]
+        if len(keys) != 1:
+            # 一次只改一个键：两条一起改，事后没人能说清"这个窗的坏是谁造成的"
+            return JSONResponse({"error": "一次只能改一个键"}, status_code=400)
+        key = keys[0]
         try:
-            result = batcher.set_max_num_seqs(int(body["max_num_seqs"]))
+            if key == "max_num_seqs":
+                result = batcher.set_max_num_seqs(int(body[key]))
+            else:
+                cap = int(app.state.cfg.max_num_batched_tokens)
+                if int(body[key]) > cap:
+                    return JSONResponse(
+                        {"error": f"token_budget={body[key]} 超过引擎安全上限 {cap}"},
+                        status_code=409)
+                result = batcher.set_token_budget(int(body[key]))
         except ValueError as e:
             # 越界的改动一律拒绝，不"尽力而为"：降到 batch_target 以下会让组批器
             # 永久阻塞且不报错，是最坏的一种失败。
             return JSONResponse({"error": str(e)}, status_code=409)
         # cfg 也同步：/info 与 summary 读的是它，两边不一致会让"这批为什么是 8 条"
         # 事后无法解释。
-        app.state.cfg.max_num_seqs = result["new"]
+        if key == "max_num_seqs":
+            app.state.cfg.max_num_seqs = result["new"]
+        else:
+            app.state.cfg.token_budget = result["new"]
         applied_ns = now_ns()
-        print(f"[admin] max_num_seqs {result['old']} -> {result['new']} "
-              f"(inflight={result['inflight_now']}, free={result['free_slots_now']})",
-              flush=True)
+        print(f"[admin] {key} {result['old']} -> {result['new']}"
+              + (f" (inflight={result['inflight_now']}, free={result['free_slots_now']})"
+                 if key == "max_num_seqs" else " (policy 不读它，no-op)")
+              , flush=True)
         return JSONResponse({**result, "applied_ns": applied_ns})
 
     @app.post("/generate")

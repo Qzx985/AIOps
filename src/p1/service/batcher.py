@@ -169,6 +169,32 @@ class BarrierBatcher:
                 "note": ("新上限等于 batch_target：会退化成'等全部槽空才发车'的串行批"
                          if int(value) == bt else "")}
 
+    def set_token_budget(self, value: int) -> dict:
+        """运行中改 token 预算。**S5 只把它当"无关变更"用**（ADR 0006 D-34）。
+
+        `_pack()` 的第一行就是 `if self.policy != "budget": return ...`，
+        所以在 fcfs/passthrough 臂上，这个值在整条决策路径上**从未被读取**：
+        装箱、跳过计数、老化置顶、强制单发四条路都走不到。
+        因此改它是一次**可证明的 no-op**——账本有行、有真实生效时刻、下游零行为变化。
+        这正是它能当混淆项的原因：它不像"改 max_num_seqs 15→14"，后者只是"幅度小"，
+        而"幅度小"不等于"无因果"。
+
+        对 budget 臂它**是**生效参数，改它就是一次真实的容量变化 —— 一律拒绝。
+        把这种变更伪装成"无关"，等于在混淆实验里偷偷种一个真故障。
+        """
+        if self.policy == "budget":
+            raise ValueError(
+                "policy=budget 时 token_budget 是生效参数，热改它就是真故障；"
+                "「无关变更」实验不许用它（conf/s5.yaml::unrelated_change.guard）")
+        if int(value) < 1:
+            raise ValueError(f"token_budget 必须 ≥ 1：{value}")
+        old = self.token_budget
+        self.token_budget = int(value)
+        return {"key": "token_budget", "old": old, "new": int(value),
+                "read_by_policy": self.policy,
+                "noop": True,
+                "note": f"policy={self.policy} 不读 token_budget，本次变更下游零影响"}
+
     # ---------------------------------------------------------------- 主循环
     async def run(self) -> None:
         while True:

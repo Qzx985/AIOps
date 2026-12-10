@@ -86,7 +86,7 @@ WORKLOAD_KEYS = {
 CONFIG_CHANGE_KEYS = {"at_s", "key", "value"}
 # 目前只支持热改组批器的并发上限（D-25）。不许在这里悄悄塞引擎参数：
 # 引擎参数改了必须重启，那是另一条路，不能伪装成热改。
-CONFIG_CHANGE_ALLOWED = {"max_num_seqs"}
+CONFIG_CHANGE_ALLOWED = {"max_num_seqs", "token_budget"}
 
 
 @dataclass
@@ -154,6 +154,7 @@ class Manifest:
                 raise ValueError(f"manifest.workload 缺 {k}（{p}）")
         phases = _parse_phases(wl.get("phases"), p)
         changes = _parse_config_changes(raw.get("config_changes"), p)
+        _check_changes_vs_policy(str(raw["policy"]), changes, p)
         return cls(
             run_id=str(raw["run_id"]),
             policy=str(raw["policy"]),
@@ -250,6 +251,22 @@ def _parse_config_changes(raw: Any, p: Path) -> list[dict[str, Any]]:
             raise ValueError(f"config_changes[{i}].at_s 必须 > 0（{p}）")
         prev = ch["at_s"]
     return out
+
+
+def _check_changes_vs_policy(policy: str, changes: list[dict[str, Any]], p: Path) -> None:
+    """`token_budget` 只在 fcfs/passthrough 臂上才是"无关变更"（ADR 0006 D-34）。
+
+    对 budget 臂它是**生效参数**（装箱直接读它），热改它就是一次真实的容量变化。
+    所以这种组合在**解析阶段**就拒掉，而不是等服务返回 409——
+    让一个"本该是混淆项"的变更在 45 s 时把真故障顺手种进去，是最坏的一种失败。
+    """
+    if policy == "budget":
+        for ch in changes:
+            if ch["key"] == "token_budget":
+                raise ValueError(
+                    f"policy=budget 时不许热改 token_budget（at_s={ch['at_s']:g}）："
+                    f"它是 budget 臂的生效参数，改它就是真故障，不是「无关变更」"
+                    f"（conf/s5.yaml::unrelated_change.guard）（{p}）")
 
 
 # ============================================================================
@@ -804,7 +821,7 @@ async def apply_config_changes(man: Manifest, base_url: str, store: obsdb.ObsDB,
         change_id = f"{man.run_id}-cc{i:02d}"
         try:
             r = httpx.post(f"{base_url}/admin/limit",
-                           json={"max_num_seqs": ch["value"]}, timeout=10.0)
+                           json={ch["key"]: ch["value"]}, timeout=10.0)
         except httpx.HTTPError as e:
             raise RuntimeError(
                 f"{change_id}: 变更请求失败（at_s={ch['at_s']}）：{e}") from e
