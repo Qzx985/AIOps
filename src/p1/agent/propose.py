@@ -1,0 +1,262 @@
+"""S6 提案生成：一条诊断 → 一份可审的方案（影响面 / 预期收益 / 回滚方案）。
+
+## 三条不许绕过的规则
+
+1. **`primary_cause` 为 NULL 时不出提案。** "不知道该修什么就不要动手"——
+   这是 S5 那 3 条"证据不足"诊断在 S6 的直接用途，不是边角料。
+2. **动作必须与根因对应**（`conf/s6.yaml::actions.cause_map`）。
+   对到达率突增去做"恢复并发上限"，是在修一个没坏的东西；
+   而修错方向的处置会被观察窗"验证为有效"（因为负载变了），这比不修更危险。
+3. **预期收益必须有基线支撑**。基线取**同一个 run 的 w0**（预注册的基线窗）。
+   拿不到基线就不写收益——不许拍一个"预计降 40%"然后让观察窗去追它。
+
+## 数字从哪来（C 红线）
+
+- 当前值：`incidents.observed_value`（这条告警测到的数），
+- 基线：同 run w0 的 short ttft p95，用 `rules` 的窗口与派生量现算（B.8 同一定义处），
+- 影响面：`incidents.evidence_json.affected_request_ids` 的条数与 `n_affected`，
+- 目标配置版本：`v-<run_id>-<key>-<value>`，与 `config_changes.config_version` 同一标签，
+  所以执行后能靠它把"这次处置"和"那次配置变更" join 起来。
+
+提案里出现的每个数都能指到一个 request_id 或一行 config_changes，否则不写。
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from p1.agent import instruct
+from p1.diag import rules as dg
+from p1.metrics import timing
+
+
+class ProposalRefused(RuntimeError):
+    """拒绝出提案。**这是一个合法结论**，不是失败。
+
+    与异常的区别在于语义：拒绝是"这个处置不该做"，异常是"程序坏了"。
+    调用方（CLI / run.py）应当把拒绝原因印出来或写进账本，不许静默吞掉。
+    """
+
+
+def load_spec(path: Any = None) -> dict[str, Any]:
+    """读 `conf/s6.yaml`。只认 preregistered 的文件（B.10）。"""
+    import yaml  # noqa: PLC0415
+
+    from pathlib import Path  # noqa: PLC0415
+
+    from p1.observe import db as obsdb  # noqa: PLC0415
+
+    p = Path(path) if path is not None else obsdb.REPO_ROOT / "conf/s6.yaml"
+    raw = yaml.safe_load(p.read_text(encoding="utf-8"))
+    if not raw.get("preregistered"):
+        raise ValueError(f"{p} 未标 preregistered: true，不许当判据来源（B.10）")
+    if not (raw.get("actions") or {}).get("cause_map"):
+        raise ValueError(f"{p} 缺 actions.cause_map：动作与根因的对应关系必须预注册")
+    return raw
+
+
+def baseline_p95(store: Any, run_id: str) -> tuple[float | None, int]:
+    """同 run 基线窗（w0）的 short ttft p95。
+
+    窗口与派生量复用 `rules`，不另写一套（B.8）。样本不足就返回 (None, n)，
+    不拿"半个窗"凑数。
+    """
+    run = store.conn.execute(
+        "SELECT load_t0_ns, discard_start_s, duration_s FROM runs WHERE run_id=?",
+        (run_id,)).fetchone()
+    if run is None or run["load_t0_ns"] is None:
+        return None, 0
+    _rules, det = dg.load_rules()
+    wins = dg.build_windows(int(run["load_t0_ns"]), float(run["discard_start_s"] or 0.0),
+                            float(run["duration_s"]), float(det.get("window_s", 15)))
+    if not wins:
+        return None, 0
+    w0 = wins[0]
+    values = [s.ttft_ms for planned_ns, s in dg.collect_samples(store.conn, run_id)
+              if w0.start_ns <= planned_ns < w0.end_ns
+              and s.prompt_class == "short" and s.status == "success"
+              and s.ttft_ms is not None]
+    if not values:
+        return None, 0
+    return timing.pct(values, 0.95), len(values)
+
+
+def _latest_diagnosis(store: Any, incident_id: str) -> Any:
+    return store.conn.execute(
+        "SELECT * FROM diagnoses WHERE incident_id=? "
+        "ORDER BY created_at_ns DESC, engine_version DESC LIMIT 1",
+        (incident_id,)).fetchone()
+
+
+def _incident(store: Any, incident_id: str) -> Any:
+    return store.conn.execute(
+        "SELECT * FROM incidents WHERE incident_id=?", (incident_id,)).fetchone()
+
+
+def build_proposal(store: Any, ins: instruct.Instruction,
+                   spec: dict[str, Any] | None = None) -> dict[str, Any]:
+    """指令 → 提案 dict（三件套 + 执行参数）。拒绝时抛 ProposalRefused。"""
+    spec = spec or load_spec()
+    acts = spec["actions"]
+    cause_map = {k: v for k, v in acts["cause_map"].items() if v}
+
+    inc = _incident(store, ins.incident_id)
+    if inc is None:
+        raise ProposalRefused(f"incident_id={ins.incident_id} 不存在")
+    if inc["merged_into"] is not None:
+        raise ProposalRefused(
+            f"{ins.incident_id} 是被合并的告警行（merged_into={inc['merged_into']}）；"
+            f"处置的对象是事件头，不是它下面的某个窗口")
+
+    diag = _latest_diagnosis(store, ins.incident_id)
+    if diag is None:
+        raise ProposalRefused(f"{ins.incident_id} 还没有诊断：先跑 s5_attribute.py")
+    cause = diag["primary_cause"]
+    if cause is None:
+        raise ProposalRefused(
+            f"{ins.incident_id} 的诊断是「证据不足」（primary_cause=NULL，"
+            f"最高分 {_top_score(diag):.2f}）：不知道该修什么就不要动手（ADR 0007 D-38）")
+
+    expected = cause_map.get(str(cause))
+    if expected is None:
+        raise ProposalRefused(
+            f"根因 {cause!r} 没有对应的处置动作（conf/s6.yaml::actions.cause_map）；"
+            f"硬套一个动作等于把「没有方案」伪装成「有方案」")
+    if ins.action_type != expected:
+        raise ProposalRefused(
+            f"根因是 {cause}，对应动作是 {expected}，指令却要求 {ins.action_type}："
+            f"修错方向比不修更危险（观察窗会因为负载变化而「验证有效」）")
+
+    run_id = str(inc["run_id"])
+    base, base_n = baseline_p95(store, run_id)
+    if base is None or base_n < int((spec.get("evaluation") or {})
+                                    .get("min_short_samples", 20)):
+        # 没有可比基线就不写收益。宁可提案里只写"收益待定"，也不拍一个数。
+        raise ProposalRefused(
+            f"{run_id} 的基线窗（w0）只有 {base_n} 条 short 成功请求，"
+            f"少于 20：没有可比基线就不写预期收益")
+
+    current = float(inc["observed_value"])
+    gain_pct = (1 - base / current) * 100 if current else None
+    ev = _evidence(inc)
+    n_affected = int(ev.get("n_affected") or 0)
+    sample_ids = list(ev.get("affected_request_ids") or [])[:3]
+
+    key, to_val, old_val = _action_params(store, run_id, ins, acts)
+    target_version = f"v-{run_id}-{key}-{to_val}"
+    window_s = _observe_window_s(spec)
+
+    proposal = {
+        "impact": (
+            f"{key} {old_val}→{to_val}（服务侧热改，不重启、不打断在飞请求）；"
+            f"影响窗口 w3–w4；本窗越线请求 {n_affected} 条，例如 {sample_ids}"),
+        "expected_gain": (
+            f"short ttft p95 从 {current:.0f} ms 回到同 run 基线 {base:.0f} ms"
+            f"（w0，n={base_n}），即约 {gain_pct:.0f}%"
+            if gain_pct is not None else
+            f"当前 {current:.0f} ms，基线不可得：收益待定"),
+        "rollback": (
+            f"/admin/limit 反向改回 {key}={old_val}；撤销后按 w5–w6 复核 "
+            f"p95 与处置前相差 ≤ 25%，且不再新发告警（conf/s6.yaml::judgement.undo）"),
+        "params": {
+            "action_type": ins.action_type,
+            "config_key": key,
+            "from": old_val,
+            "to": to_val,
+            "target_config_version": target_version,
+            "observe_window_s": window_s,
+            "run_id": run_id,
+            "cause": str(cause),
+            "baseline_p95_ms": None if base is None else round(float(base), 1),
+            "current_p95_ms": round(current, 1),
+            "n_affected": n_affected,
+        },
+        "evidence_refs": {
+            "incident_id": str(inc["incident_id"]),
+            "diagnosis_id": str(diag["diagnosis_id"]),
+            "request_ids": sample_ids,
+            "window_start_ns": int(inc["window_start_ns"]),
+        },
+    }
+    return proposal
+
+
+def _service_default(key: str) -> int:
+    """静态服务配置里的值（`conf/service/default.yaml`）。
+
+    为什么可以读：这是公开输入的一部分（服务配置本来就是实验变量），
+    不是根因标签。跑过的 run 里如果没出现过这个键的变更，生效值就是它。
+    """
+    import yaml  # noqa: PLC0415
+
+    from p1.observe import db as obsdb  # noqa: PLC0415
+
+    p = obsdb.REPO_ROOT / "conf/service/default.yaml"
+    raw = yaml.safe_load(p.read_text(encoding="utf-8"))
+    if key not in raw:
+        raise ProposalRefused(f"{p} 里没有 {key}：无法确定当前生效值，不猜")
+    return int(raw[key])
+
+
+def _top_score(diag: Any) -> float:
+    import json  # noqa: PLC0415
+
+    try:
+        ranked = json.loads(diag["ranked_json"])
+        return float(ranked[0]["score"])
+    except (ValueError, KeyError, IndexError, TypeError):
+        return 0.0
+
+
+def _evidence(inc: Any) -> dict[str, Any]:
+    import json  # noqa: PLC0415
+
+    try:
+        return json.loads(inc["evidence_json"])
+    except (ValueError, TypeError):
+        return {}
+
+
+def _action_params(store: Any, run_id: str, ins: instruct.Instruction,
+                   acts: dict[str, Any]) -> tuple[str, int, int]:
+    """定 (config_key, 新值, 旧值)。旧值必须来自库里，不许来自指令。
+
+    撤销要靠"旧值"回到原状，而"旧值"只可信账本/配置变更流水（B.15）。
+    允许用指令覆盖新值；但若指令给的新值与基线一致（等于没改），直接拒绝。
+    """
+    if ins.action_type in ("restore_config", "resize_capacity"):
+        key = "max_num_seqs"
+        row = store.conn.execute(
+            "SELECT old_value, new_value, ts_ns FROM config_changes "
+            "WHERE run_id=? AND config_key=? ORDER BY ts_ns DESC LIMIT 1",
+            (run_id, key)).fetchone()
+        if row is not None:
+            old_val = int(row["new_value"])      # 当前生效值 = 最近一次变更的新值
+        else:
+            # 没有变更记录 = 这次 run 用的是静态服务配置。读它，不猜
+            # （静态配置是公开输入，不是标签；读它不违反 B.12）。
+            old_val = _service_default(key)
+        to_val = int(ins.params.get(
+            "max_num_seqs",
+            acts[ins.action_type].get("to_max_num_seqs", 15)))
+        if to_val == old_val:
+            # 这条比"不知道旧值"更常见也更值得说清：基座已经顶到引擎上限，
+            # "扩容"在这个系统里无处可扩（ADR 0007 D-39 记的就是这件事）。
+            raise ProposalRefused(
+                f"{key} 当前已经是 {old_val}，改到 {to_val} 等于没改："
+                f"{'已顶到引擎 --max-num-seqs 上限，没有向上余量' if old_val >= 15 else '这不是一次处置'}")
+        return key, to_val, old_val
+
+    if ins.action_type == "isolate_long":
+        return "isolate_long", int(ins.params.get(
+            "long_max_num_seqs",
+            (acts.get("isolate_long") or {}).get("long_max_num_seqs") or 4)), 0
+
+    raise ProposalRefused(f"动作 {ins.action_type} 在本阶段没有实现（noop 不该出提案）")
+
+
+def _observe_window_s(spec: dict[str, Any]) -> float:
+    """观察窗 = 处置段的长度（conf/s6.yaml::timeline.segments.after）。"""
+    tl = spec.get("timeline") or {}
+    seg = (tl.get("segments") or {}).get("after") or [3, 4]
+    return float(len(seg) * float(tl.get("window_s", 15)))

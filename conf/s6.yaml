@@ -110,6 +110,15 @@ judgement:
 # ============================================================================
 
 actions:
+  # 根因 → 处置动作。写在这里而不是代码里：它是"该修什么"的判据，
+  # 属于预注册；代码只读不算（ADR 0007 §5 那张表就是这个）。
+  cause_map:
+    concurrency_limit_drop: restore_config
+    arrival_surge: resize_capacity
+    input_length_shift: isolate_long
+    # 尾效应没有对应处置：它不是一个"配置错了"，而是批组成的代价（PLAN D7），
+    # 硬套一个动作等于把"没有方案"伪装成"有方案"。为空即拒绝出提案。
+    batch_tail_effect: null
   restore_config:
     class: a-conc
     fault: "max_num_seqs 15→8 @21 s（服务侧并发上限下调）"
