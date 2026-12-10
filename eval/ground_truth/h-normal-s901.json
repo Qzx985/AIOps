@@ -1,0 +1,25 @@
+{
+  "run_id": "h-normal-s901",
+  "label_version": 1,
+  "fault_class": null,
+  "fault_dim": null,
+  "fault_onset_s": null,
+  "fault_onset_ref": null,
+  "window_s": 15.0,
+  "window_mode": "non_overlapping",
+  "seed": 901,
+  "injected": {
+    "phases": [
+      {
+        "start_s": 0.0,
+        "arrival_rate_rps": 2.67,
+        "prompt_mix": "short"
+      }
+    ],
+    "config_changes": []
+  },
+  "strength_rule": "不注入：全程 short、恒定到达率",
+  "expected_signal": "正常组：任何稳态窗都不应越线（误报为 0）",
+  "readable_by": "只有 eval/ 下程序（AGENT.md B.12）",
+  "created_at": "2026-12-10T21:10:00+08:00"
+}

@@ -190,15 +190,110 @@ def write(run_id: str, seed: int, name: str, cls: dict, dry: bool,
         print(f"[truth] {gp.relative_to(REPO)}")
 
 
+def write_normal(run_id: str, seed: int, dry: bool,
+                 *, base_rate: float = BASE_RATE, base_slots: int = 15) -> None:
+    """**正常组**：不注入故障、不执行处置，只跑基座。
+
+    为什么要单独一组：holdout 的处置组判"处置有效"，正常组判"**误报为 0**"。
+    如果一个"什么都没发生"的 run 也能报出告警，那前面所有事件判据都要打折。
+    所以这一组**不注入任何变化**——注入一点都会污染这个命题。
+
+    与处置组的三处不同：
+      · 单相位（没有 21 s 换脸），config_changes 空；
+      · 没有 action_plan（所以不需要人工 approve，也走不到 observe）；
+      · ground truth 里**没有 `remediation` 键**——`make eval` 就是靠这个分派到"正常组"。
+
+    `judgement_spec_version` 仍写 2：该字段说的是"这个 run 按哪版判据判"，
+    正常组也要被判（误报为 0），只是不走 `execute.observe`。
+    """
+    text = f"""\
+# {run_id}.yaml — S7 holdout **正常组**（seed={seed}）
+#
+# 本文件由 scripts/s6_make_manifests.py --normal 生成。
+# 不注入故障、不执行处置：它用来验证"健康系统上规则不误报"（G7 的一部分）。
+# 注入任何变化都会污染这个命题，所以这里是单相位、config_changes 空、action_plan 空。
+# 预注册：必须在跑之前 commit（make run 拒脏 conf）。
+# 一个 run_id 只跑一次，改任何参数 = 新 run_id（AGENT.md B.5）。
+
+run_id: {run_id}
+policy: fcfs
+seed: {seed}
+workload:
+  prompt_mix: short
+  arrival_rate_rps: {base_rate:g}
+  duration_s: {DURATION_S:g}
+  max_tokens: 64
+  max_in_flight: 512
+  long_ratio: 0.0
+  discard_start_s: {DISCARD_S:g}
+  phases:
+  - start_s: 0
+    arrival_rate_rps: {base_rate:g}
+    prompt_mix: short
+policy_config:
+  max_wait_ms: 50
+  batch_target: 8
+service_config: conf/service/pinned-kv.yaml
+model_revision: b968826d9c46dd6066d109eabc6255188de91218
+engine: vllm 0.34.0
+judgement_spec_version: 2
+notes: 'S7 holdout 正常组，seed={seed}。
+
+  基座：short@{base_rate:g} rps / fcfs / batch_target=8 / max_wait=50 / 并发上限 {base_slots}。
+  **不注入故障、不执行处置**：单相位、config_changes 空、action_plan 空。
+
+  判据（跑前写死）：**所有 7 个稳态窗都不许越线**（误报为 0）。
+  判法见 `eval/s7_score.py::score_normal`：用 `dg.evaluate_run` **离线现算**，
+  不读 incidents 表——空表分不清"跑过没越线"与"从没跑过"（S6 就栽在这）。
+  有窗口因样本不足判不了 → 记 not_measured，不许当成"零误报"。
+
+  时段：duration {DURATION_S:g}s，扣掉 discard {DISCARD_S:g}s 后 7 个整窗，与 holdout 其它组同构。'
+"""
+    p = RUNS / f"{run_id}.yaml"
+    if dry:
+        print(f"--- {p.name} ---\n{text}")
+    else:
+        p.write_text(text, encoding="utf-8")
+        print(f"[write] {p.relative_to(REPO)}")
+
+    # 真值里**故意没有 `remediation` 键**：make eval 靠它分派到"正常组"。
+    gt = {
+        "run_id": run_id, "label_version": 1,
+        "fault_class": None, "fault_dim": None,
+        "fault_onset_s": None, "fault_onset_ref": None,
+        "window_s": 15.0, "window_mode": "non_overlapping", "seed": seed,
+        "injected": {"phases": [{"start_s": 0.0, "arrival_rate_rps": base_rate,
+                                 "prompt_mix": "short"}],
+                     "config_changes": []},
+        "strength_rule": "不注入：全程 short、恒定到达率",
+        "expected_signal": "正常组：任何稳态窗都不应越线（误报为 0）",
+        "readable_by": "只有 eval/ 下程序（AGENT.md B.12）",
+        "created_at": "2026-12-10T21:10:00+08:00",
+    }
+    if not dry:
+        gp = GT / f"{run_id}.json"
+        gp.write_text(json.dumps(gt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        print(f"[truth] {gp.relative_to(REPO)}")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--class", dest="klass", required=True, choices=sorted(CLASSES))
+    ap.add_argument("--class", dest="klass", choices=sorted(CLASSES),
+                    help="故障类别；--normal 时可省略")
     ap.add_argument("--seeds", nargs="+", type=int, default=[101, 102])
     ap.add_argument("--base-rate", type=float, help="arrival 类的基座到达率（默认 1.7）")
     ap.add_argument("--surge", type=float, help="arrival 类的阶跃到达率（默认 3.5）")
     ap.add_argument("--tag", help="run_id 里加一段标签（pilot 用，如 p17）")
+    ap.add_argument("--prefix", choices=("a", "h"), default="a",
+                    help="run_id 前缀：a=处置组（S6），h=holdout（S7）")
+    ap.add_argument("--normal", action="store_true",
+                    help="生成正常组（不注入、不处置、真值里无 remediation）")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
+    if args.normal:
+        for seed in args.seeds:
+            write_normal(f"h-normal-s{seed}", seed, args.dry_run)
+        return 0
     cls = dict(CLASSES[args.klass])
     base_rate = BASE_RATE
     if args.klass == "arrival":
@@ -209,7 +304,7 @@ def main() -> int:
         cls["base_rate"] = base_rate
     tag = f"-{args.tag}" if args.tag else ""
     for seed in args.seeds:
-        write(f"a-{args.klass}{tag}-s{seed}", seed, args.klass, cls,
+        write(f"{args.prefix}-{args.klass}{tag}-s{seed}", seed, args.klass, cls,
               args.dry_run, base_rate=base_rate)
     return 0
 

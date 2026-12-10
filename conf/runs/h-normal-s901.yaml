@@ -1,0 +1,41 @@
+# h-normal-s901.yaml — S7 holdout **正常组**（seed=901）
+#
+# 本文件由 scripts/s6_make_manifests.py --normal 生成。
+# 不注入故障、不执行处置：它用来验证"健康系统上规则不误报"（G7 的一部分）。
+# 注入任何变化都会污染这个命题，所以这里是单相位、config_changes 空、action_plan 空。
+# 预注册：必须在跑之前 commit（make run 拒脏 conf）。
+# 一个 run_id 只跑一次，改任何参数 = 新 run_id（AGENT.md B.5）。
+
+run_id: h-normal-s901
+policy: fcfs
+seed: 901
+workload:
+  prompt_mix: short
+  arrival_rate_rps: 2.67
+  duration_s: 111
+  max_tokens: 64
+  max_in_flight: 512
+  long_ratio: 0.0
+  discard_start_s: 6
+  phases:
+  - start_s: 0
+    arrival_rate_rps: 2.67
+    prompt_mix: short
+policy_config:
+  max_wait_ms: 50
+  batch_target: 8
+service_config: conf/service/pinned-kv.yaml
+model_revision: b968826d9c46dd6066d109eabc6255188de91218
+engine: vllm 0.34.0
+judgement_spec_version: 2
+notes: 'S7 holdout 正常组，seed=901。
+
+  基座：short@2.67 rps / fcfs / batch_target=8 / max_wait=50 / 并发上限 15。
+  **不注入故障、不执行处置**：单相位、config_changes 空、action_plan 空。
+
+  判据（跑前写死）：**所有 7 个稳态窗都不许越线**（误报为 0）。
+  判法见 `eval/s7_score.py::score_normal`：用 `dg.evaluate_run` **离线现算**，
+  不读 incidents 表——空表分不清"跑过没越线"与"从没跑过"（S6 就栽在这）。
+  有窗口因样本不足判不了 → 记 not_measured，不许当成"零误报"。
+
+  时段：duration 111s，扣掉 discard 6s 后 7 个整窗，与 holdout 其它组同构。'

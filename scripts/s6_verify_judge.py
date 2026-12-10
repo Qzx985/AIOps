@@ -261,11 +261,10 @@ def main() -> int:
         m = Manifest.load(write("b", {"judgement_spec_version": 2,
                                       "action_plan": [{"at_s": 51, "action_id": "x|apply"}]}))
         check("显式 v2 被读进 Manifest", m.judgement_spec_version == 2)
-        try:
-            Manifest.load(write("c", {"judgement_spec_version": 2}))
-            check("v2 但没有 action_plan 必须被拒", False, "竟然没抛")
-        except ValueError as e:
-            check("v2 但没有 action_plan 必须被拒", True, str(e)[:70])
+        m = Manifest.load(write("c", {"judgement_spec_version": 2}))
+        check("v2 但没有 action_plan 也允许（正常组/holdout 对照要被 make eval 判）",
+              m.judgement_spec_version == 2 and not m.action_plan,
+              "该字段说的是'按哪版判据判'，与有没有动作无关")
         try:
             Manifest.load(write("d", {"judgement_spec_version": 9}))
             check("非法版本号被拒", False, "竟然没抛")

@@ -176,9 +176,12 @@ class Manifest:
                 f"judgement_spec_version 只支持 1（conf/s6.yaml）或 2（conf/s6_v2.yaml），"
                 f"拿到 {spec_ver}（{p}）")
         if spec_ver != 1 and not plan:
-            raise ValueError(
-                f"judgement_spec_version={spec_ver} 但 manifest 没有 action_plan："
-                f"判据版本只在有处置动作时才有意义（{p}）")
+            # 允许，但要写清楚语义：`judgement_spec_version` 说的是"这个 run 按哪版判据判"，
+            # 与有没有 action_plan 无关。有动作时它决定 observe 用哪版；没有动作时
+            # （正常组 / holdout 对照）它只影响 `make eval` 的判据来源。
+            # 早先这里要求"v2 必须配 action_plan"，是为了挡"给一个没有被判的东西贴版本号"，
+            # 但正常组确实要被判（误报为 0），所以放行。
+            pass
         return cls(
             run_id=str(raw["run_id"]),
             policy=str(raw["policy"]),
