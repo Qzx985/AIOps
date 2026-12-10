@@ -140,6 +140,7 @@ class RunFeatures:
     arrival_rate_rps: float          # manifest 顶层的基座值，不含相位（见模块开头）
     baseline_windows: list[int]
     windows: list[WindowFeatures]
+    baseline_stats: dict[str, Any] = field(default_factory=dict)
 
     def window(self, index: int) -> WindowFeatures:
         for w in self.windows:
@@ -353,7 +354,8 @@ def extract_run(store: obsdb.ObsDB, run_id: str,
     return RunFeatures(
         run_id=run_id, policy=str(run["policy"]), prompt_mix=str(run["prompt_mix"]),
         arrival_rate_rps=float(run["arrival_rate_rps"]),
-        baseline_windows=baseline, windows=out)
+        baseline_windows=baseline, windows=out,
+        baseline_stats={k: v for k, v in base_stats.items()})
 
 
 def _error_rate(bucket: Sequence[dg.Sample]) -> float | None:
