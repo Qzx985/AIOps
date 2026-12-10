@@ -1,0 +1,45 @@
+# c-burst-s102.yaml — S5 混叠组（seed=102）
+#
+# 本文件由 scripts/s5_make_manifests.py 生成，参数来自 conf/s5.yaml::ablation。
+# 只声明"第 45 秒负载/配置变了一次、第 60 秒改了一个不生效的键"，
+# 不写这次变更属于哪类故障 —— 那层信息在 eval/ground_truth/（AGENT.md B.12）。
+# 预注册：必须在跑之前 commit（make run 拒脏 conf）。
+# 一个 run_id 只跑一次，改任何参数 = 新 run_id（AGENT.md B.5）。
+
+run_id: c-burst-s102
+policy: fcfs
+seed: 102
+workload:
+  prompt_mix: short
+  arrival_rate_rps: 2.67
+  duration_s: 90.0
+  max_tokens: 64
+  max_in_flight: 512
+  long_ratio: 0.0
+  discard_start_s: 6.0
+  phases:
+  - start_s: 0
+    arrival_rate_rps: 2.67
+    prompt_mix: short
+  - start_s: 45
+    arrival_rate_rps: 4.6
+    prompt_mix: short
+policy_config:
+  max_wait_ms: 50
+  batch_target: 8
+service_config: conf/service/pinned-kv.yaml
+model_revision: b968826d9c46dd6066d109eabc6255188de91218
+engine: vllm 0.34.0
+config_changes:
+- at_s: 60
+  key: token_budget
+  value: 1536
+notes: 'S5 混叠组 burst 臂，seed=102，X=4.6 rps。
+
+  基座：short@2.67 rps / fcfs / batch_target=8 / max_wait=50。
+  第 45 s 起到达率阶跃到 4.6 并持续到 run 结束
+  （与 f-arrival 同机制，只弱化强度）；第 60 s 改一个不生效的键。
+  变更性质不在本文件里记录（AGENT.md B.12）。
+
+  X 的定档依据写在 s5-pilot-c-burst*-s101 的结果与 ADR 0006 D-33 里。
+  对齐口径：故障段整窗 w2–w4 × 3 seed 池化，容差 10%。'
