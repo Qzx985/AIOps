@@ -226,6 +226,31 @@ def main() -> int:
                                  "syn-act:tail:w003 restore_config max_num_seqs=15"), spec),
                          (propose.ProposalRefused,))
 
+    print("\n=== 6. 提案里印的**验收口径**必须跟判据版本走 ===")
+    # 这一节是踩出来的：回滚方案原本写死"相差 ≤25%（conf/s6.yaml）"，
+    # 而 v2 的撤销判据是"≥1.5× 基线 + 越线窗重现"且只看 w6 ——
+    # 写死的结果是"批准的人读到 A、门禁按 B 裁"，比算错一个数更难发现。
+    # 另：v2 的 undo 里没有 tolerance_pct 这个键（叫 undo_rel_floor），
+    # 照抄 v1 的读法会 KeyError —— 那一炸发生在提案阶段，不是跑到一半。
+    v1 = propose.load_spec(version=1)
+    v2 = propose.load_spec(version=2)
+    c1, c2 = propose.undo_criterion(v1), propose.undo_criterion(v2)
+    check("v1 口径：相差 ≤25%，指回 conf/s6.yaml",
+          "≤25" in c1["sentence"] and "conf/s6.yaml" in c1["sentence"], c1["sentence"][:60])
+    check("v2 口径：≥1.5× 基线、只看 w6、指回 conf/s6_v2.yaml",
+          "≥1.5" in c2["sentence"] and "w6" in c2["sentence"]
+          and "conf/s6_v2.yaml" in c2["sentence"], c2["sentence"][:70])
+    check("两版口径确实不同（说明不是写死的一句话）",
+          c1["sentence"] != c2["sentence"]
+          and "≤25" not in c2["sentence"])
+    # 断言查具体措辞，不查"有没有出现某个词"：v2 的文案为了说清"不是那句老话"
+    # 会引用「不再新发」，全文搜词会命中自己的解释（这一节第一次就踩了）。
+    check("v2 的撤销预期要求**重新出现越线窗**（告警重现），且不再断言「且不再新发告警」",
+          "重新出现越线窗" in c2["expect"] and "且不再新发" not in c2["expect"],
+          c2["expect"][:70])
+    check("v1 的撤销预期仍保留旧措辞（历史提案不许被改写）",
+          "且不再新发告警" in c1["expect"], "v1 是既成事实，只读不改")
+
     print()
     print(f"共 {_ok + _fail} 项，PASS {_ok}，FAIL {_fail}")
     return 0 if _fail == 0 else 1

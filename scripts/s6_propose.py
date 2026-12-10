@@ -55,12 +55,10 @@ def invert(spec: dict, apply_prop: dict, *, action_id: str,
     """
     p = apply_prop["params"]
     key, frm, to = p["config_key"], p["from"], p["to"]
+    crit = propose.undo_criterion(spec)
     return {
         "impact": f"撤销 {action_id}：{key} {to}→{frm}（把系统放回处置前的状态）",
-        "expected_gain": (
-            f"撤销的目的不是改善，而是**回到处置前**：预期 {key}={frm} 后，"
-            f"short ttft p95 回到故障段水平（容差 "
-            f"{spec['judgement']['undo']['tolerance_pct']}%），且不再新发告警"),
+        "expected_gain": crit["expect"],
         "rollback": (f"撤销的撤销 = 再执行一次 {action_id}；若撤销失败，"
                      f"按 conf/s6.yaml::judgement.undo 记一条 failed 并停止后续动作"),
         "params": {**{k: v for k, v in p.items() if k in
@@ -86,9 +84,13 @@ def main() -> int:
     ap.add_argument("--invert-of", help="给某个已存在的动作生成撤销方案（参数取逆）")
     ap.add_argument("--invert-to", help="撤销方案的 action_id（配 --invert-of）")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--spec-version", type=int, default=1, choices=(1, 2),
+                    help="判据版本：1=conf/s6.yaml，2=conf/s6_v2.yaml。"
+                         "它决定回滚方案与撤销预期里印的**验收口径**——"
+                         "写死旧口径会让批准的人读到 A、门禁按 B 裁")
     args = ap.parse_args()
 
-    spec = propose.load_spec()
+    spec = propose.load_spec(version=args.spec_version)
     ok = refused = 0
 
     with obsdb.ObsDB() as store:

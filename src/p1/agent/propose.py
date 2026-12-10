@@ -115,6 +115,40 @@ def _incident(store: Any, incident_id: str) -> Any:
         "SELECT * FROM incidents WHERE incident_id=?", (incident_id,)).fetchone()
 
 
+def undo_criterion(spec: dict[str, Any]) -> dict[str, str]:
+    """撤销动作的**验收口径**，按判据版本渲染成三句人话（回滚方案 / 预期收益 / 短标签）。
+
+    为什么不能写死一句话：S6 时这里印的是"相差 ≤25%（`conf/s6.yaml`）"，
+    而 v2 的撤销判据换成了"≥1.5× 基线 + 越线窗重现"、且只看 w6。
+    写死的结果不是数字旧了，而是**批的和判的不是一件事** —— 批准的人读到 A，
+    门禁按 B 裁。这比算错一个数更难发现。
+
+    另一个坑：v2 的 `undo` 里根本没有 `tolerance_pct` 这个键（它叫 `undo_rel_floor`），
+    照抄 v1 的读法会直接 KeyError —— 好在是在提案阶段炸，不是跑到一半炸。
+    """
+    j = spec["judgement"]["undo"]
+    if int(spec.get("version") or 1) >= 2:
+        w = j.get("eval_windows") or spec["timeline"]["segments"]["undo"]
+        win = "w" + "+w".join(str(x) for x in w)
+        rel = float(j["undo_rel_floor"])
+        return {
+            "short": f"p95 ≥{rel:g}× 基线且该段有越线窗",
+            "sentence": (f"撤销后按 {win} 复核 p95 ≥{rel:g}× 基线，"
+                         f"且该段有越线窗（conf/s6_v2.yaml::judgement.undo）"),
+            "expect": (f"预期 {win} 的 short ttft p95 回到 ≥{rel:g}× 基线，"
+                       f"且撤销段**重新出现越线窗**——撤销=回到故障态，"
+                       f"告警重现才是它生效的证据，不是「不再新发」"),
+        }
+    tol = float(j["tolerance_pct"])
+    return {
+        "short": f"p95 与处置前相差 ≤{tol:g}%",
+        "sentence": (f"撤销后按 w5–w6 复核 p95 与处置前相差 ≤{tol:g}%"
+                     f"（conf/s6.yaml::judgement.undo）"),
+        "expect": (f"预期回到处置前：short ttft p95 回到故障段水平（容差 {tol:g}%），"
+                   f"且不再新发告警"),
+    }
+
+
 def build_proposal(store: Any, ins: instruct.Instruction,
                    spec: dict[str, Any] | None = None,
                    from_value: int | None = None) -> dict[str, Any]:
@@ -196,8 +230,7 @@ def build_proposal(store: Any, ins: instruct.Instruction,
         "rollback": (
             (f"/admin/isolate 置 on=false 并回单队列" if key == "isolate_long"
              else f"/admin/limit 反向改回 {key}={old_val}")
-            + "；撤销后按 w5–w6 复核 p95 与处置前相差 ≤ 25%"
-            + "（conf/s6.yaml::judgement.undo）"),
+            + "；" + undo_criterion(spec)["sentence"]),
         "params": {
             "action_type": ins.action_type,
             "config_key": key,
