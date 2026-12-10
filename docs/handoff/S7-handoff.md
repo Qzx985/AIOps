@@ -8,7 +8,7 @@
 ## 0. 一句话现状
 
 S6 把"提案 → 人工闸门 → 执行 → 观察 → 撤销"整条链建起来了，三类动作**全部实现**，
-账本 **80 行**（proposed 21 / approved 20 / executed 19 / observed 13 / undone 7）、有一条完整链（`a-conc-s103|apply`）。但 **G6 没过**，三条理由都写得住：
+账本 **80 行**（proposed 21 / approved 20 / executed 19 / observed 13 / undone 7）、有一条完整链（`a-conc-s103|apply`）。但 **G6 没过**，三条理由都写得住（**正式裁决见 `docs/reports/S6-gate-verdict.md`**）：
 
 1. **可复现性按预注册判据 FAIL**：处置降幅 −55.3% vs −80.2%，差 24.9 个百分点 > 20；
 2. **arrival 的撤销判据结构性失效**：29.8% / 36.8% > 25%，因为增长型故障的故障段不是稳态；
