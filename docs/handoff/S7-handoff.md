@@ -1,14 +1,14 @@
 # S7 交接单 — 从 S6（未过门禁）交接到下一轮
 
 > 面向"另一个会话、零上下文"。读这份 + `PLAN.md` + `AGENT.md` + `docs/reports/S6-stage-report.md` 即可开工。
-> 写于 2026-12-10。**`s6` 已 ff-only 合入 main（`07ca138`），但故意没有打 `g6` tag。**
+> 写于 2026-12-10。**`s6` 已 ff-only 合入 main（代码合入点 `07ca138`，其后 `bfc6eb1` 只补文档），但故意没有打 `g6` tag。**
 
 ---
 
 ## 0. 一句话现状
 
 S6 把"提案 → 人工闸门 → 执行 → 观察 → 撤销"整条链建起来了，三类动作**全部实现**，
-账本 60 行、有一条完整链（`a-conc-s103|apply`）。但 **G6 没过**，三条理由都写得住：
+账本 **80 行**（proposed 21 / approved 20 / executed 19 / observed 13 / undone 7）、有一条完整链（`a-conc-s103|apply`）。但 **G6 没过**，三条理由都写得住：
 
 1. **可复现性按预注册判据 FAIL**：处置降幅 −55.3% vs −80.2%，差 24.9 个百分点 > 20；
 2. **arrival 的撤销判据结构性失效**：29.8% / 36.8% > 25%，因为增长型故障的故障段不是稳态；
@@ -120,7 +120,7 @@ with obsdb.ObsDB() as s:
 ## 7. 环境与命令
 
 ```bash
-# 分支：从 main（07ca138，无 g6 tag）切 s6v2 或 s7
+# 分支：从 main（bfc6eb1，无 g6 tag；tag 只到 g5）切 s6v2 或 s7
 git checkout main && git checkout -b s6v2
 # Python：WSL 内 ~/.venvs/p1；脚本都要 PYTHONPATH=src
 # 观测库：artifacts/obs/p1.db（不在 git 里，评估必须在本地跑）
@@ -138,7 +138,7 @@ PYTHONPATH=src ~/.venvs/p1/bin/python scripts/s6_act.py observe --action-id 'x|a
 
 ```
 你是本项目的开发智能体。接手一个**未过门禁**的阶段：S6（处置与撤销）已合入 main
-（提交 07ca138），但**故意没有打 g6 tag**，因为 G6 没过。
+（代码 07ca138 / 文档 bfc6eb1，tag 只到 g5），但**故意没有打 g6 tag**，因为 G6 没过。
 
 先按顺序读这六份，不要跳读：
 1. PLAN.md —— 重点 §4 G6、§5 S6 清单（含两次小结）、§7 口径、§9 日志最后三行
