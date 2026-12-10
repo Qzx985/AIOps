@@ -1,0 +1,205 @@
+# conf/slo_v2.yaml — S4 告警阈值（预注册，AGENT.md B.10）
+#
+# 规则：本文件必须在**跑任何 f-* / n-s102,103 / s4-pilot 数据之前** commit。
+# 之后只允许新增版本（slo_v3.yaml），不许原地修改。
+#
+# 为什么开 v2 而不是改 v1：v1 是 S0/S1 的物证（已被 n-s101 与 12 组 m-* 引用），
+# 按 B.10 只能新增版本。v1 原样保留，它记录的是"S0 直通架构下的阈值"，
+# 恰好是 S4 要解释"为什么它失效了"的那份证据。
+#
+# v2 与 v1 的差别只有一处结构性变化：v1 的三条阈值全部建立在
+# "服务是直通、排队发生在引擎内"这个前提上。S2 之后组批权移到服务层，
+# 前提没了 —— 详见 docs/adr/0005 §1。
+
+version: 2
+created_at: "2026-12-10"
+preregistered: true
+supersedes: conf/slo.yaml   # v1 原地不动，只声明被取代关系
+
+provenance:
+  # 阈值的依据全部来自 S3 已跑完的 run（artifacts/obs/p1.db），不是 S4 数据。
+  # 这是 B.10 允许的：用已完成的实验数据标定阈值，然后在跑新数据前 commit。
+  thresholds_from: artifacts/obs/p1.db
+  runs_used:
+    - m-short-fcfs-r1-s101
+    - m-short-fcfs-r2-s101
+    - m-short-fcfs-r3-s101
+    - m-short-budget-r1-s101
+    - m-short-budget-r2-s101
+    - m-short-budget-r3-s101
+    - m-mixed-fcfs-r1-s101
+    - m-mixed-fcfs-r3-s101
+    - m-mixed-fcfs-r4-s101
+    - n-s101
+  service_config: conf/service/default.yaml
+  pinned_kv: conf/service/pinned-kv.yaml
+  model_revision: b968826d9c46dd6066d109eabc6255188de91218
+  engine: vllm 0.34.0 / torch 2.14.0+cu130
+
+# ---------------------------------------------------------------- SLO 目标
+# 与 v1 同值，不重新定义。告警阈值可以宽于 SLO，但那要单独说明（见 short_ttft_p95_breach）。
+slo:
+  short_p95_ttft_ms: 250
+  availability: 0.995
+
+# ---------------------------------------------------------------- 检测口径
+# 窗口怎么切、什么时候算"判不了"，必须先写死，否则误报率的分母可以事后挑。
+detection:
+  window_s: 15
+  # 非重叠窗（不是滑动窗）。理由：误报率的分母是"正常窗口数"，
+  # 滑动窗会让同一条请求进两个窗，分母虚高、误报率被稀释。
+  window_mode: non_overlapping
+  # 窗的起点 = 稳态窗口起点（load_t0 + discard_start_s，PLAN §7 v2），不另起一套。
+  window_origin: steady_window_start
+  # 窗内样本少于此数则判"判不了"，既不算正常也不算异常。
+  # 15 s @2.67 rps ≈ 40 条；设 20 是为了挡住低到达率档（1.2 rps ≈ 18 条），
+  # 那里 p95 实际是"第 1 大值"，波动大到没有判别意义。
+  min_samples_per_window: 20
+  # 窗口长度为什么是 15 s 而不是 v1 的 30 s：
+  #   S3 的 run 只有 90 s，扣掉 discard 剩 77–85 s -> 30 s 窗只剩 2–4 个，
+  #   MTTD 的分辨率就等于 30 s，故障刚好落在窗边界时误差一半。
+  #   实测（非重叠窗，阈值 250 ms）W=10/15/20/30 在干净 run 上误报率都是 0，
+  #   既然缩短窗口不增误报，就没有理由选粗的那个。
+
+# ---------------------------------------------------------------- 告警阈值
+alerts:
+  - name: short_ttft_p95_breach
+    metric: short.ttft_ms.p95
+    window_s: 15
+    comparator: ">"
+    threshold: 250
+    severity: warn
+    note: |
+      与 slo.short_p95_ttft_ms 同源，超标即违反 SLO。
+      **已知风险（必须连结论一起读）**：正常基线 3 组 × 6 窗 = 18 窗，实测 0 窗越线，
+      但余量极薄 —— 逐窗 p95 的次高值是 246 ms、最高值恰好 250 ms（m-short-budget-r3 第 6 窗，
+      判据是严格 > 所以未越线）。按 2.67 rps、窗内约 40 条算，p95 是"第 2 大值"，
+      单条慢请求就能把窗口顶过线。
+      所以本阈值**预计会产生误报**，S4 的任务是把误报率如实报出来，而不是把它压到 0。
+      不许在看到误报后调这个数（B.10），要调就出 slo_v3.yaml 并重新预注册。
+
+  - name: service_queue_wait_p95_high
+    metric: service.queue_wait_ms.p95
+    window_s: 15
+    comparator: ">"
+    threshold: 200
+    severity: warn
+    note: |
+      **替代 v1 的 engine.queue_wait_ms.p95 > 50 ms，那条是死规则。**
+      证据（14 个 m-*/n-* run，全部稳态窗内样本）：引擎侧 queue_wait p95 恒在
+      1.0–1.5 ms，连 3.4 rps 过载档也是 1.0 ms —— 引擎几乎不排队，排队发生在我方准入队列。
+      而服务侧 queue_wait p95：short 正常档 94–121 ms、mixed 1.2 档 268 ms、
+      mixed 2.67/3.0/3.4 档 1,276 / 1,593 / 5,099 ms。
+      200 ms 落在"short 正常（≤121）"与"mixed 1.2（268）"之间，
+      对 short 基线留 65% 余量，对已劣化档只差 34% —— 判别力集中在正确的位置。
+      v1 那条留在 v1 里不动，它就是"架构变了、阈值没变"的物证。
+
+  - name: error_rate_high
+    metric: requests.error_rate
+    window_s: 15
+    comparator: ">"
+    threshold: 0.01
+    severity: critical
+    note: |
+      分母 = 提交数，rejected / timeout / still_queued 分列（B.9）。
+      14 个历史 run 全部 100% success、零丢弃，这条从未触发过 —— 保留它是为了
+      覆盖"延迟还没坏、但已经在丢请求"这种最该立刻喊的情况。
+      预计只有 f-conc（并发上限降低）在过载到超时时才会响；若 S4 三类故障跑完它一次没响，
+      要在报告里写明"这条规则在本次故障强度下未被激活"，不许说成"没有问题"。
+
+# ---------------------------------------------------------------- 误报基线
+# 误报率的分子 = 越线窗数，分母 = 这里的 run 的全部非重叠窗数。
+# 选错了结论就是反的，所以选择与排除理由都写下来。
+fp_baseline:
+  runs:
+    - m-short-fcfs-r2-s101     # 6 窗：214 238 238 213 209 205  -> 0/6
+    - m-short-fcfs-r3-s101     # 6 窗：214 216 234 212 212 246  -> 0/6
+    - m-short-budget-r3-s101   # 6 窗：216 215 235 215 213 250  -> 0/6（压线）
+  total_windows: 18
+  observed_breaches: 0
+  workload: "short / 2.67 与 3.0 rps / fcfs 与 budget —— 与 S4 故障 run 的基座同类"
+  excluded:
+    - run: m-short-budget-r2-s101
+      reason: "整段 p95 228 ms 在 SLO 内，但非重叠 15 s 窗 2/6 越线（256、264），窗级不稳；纳入会把基线自带 33% 误报"
+    - run: m-short-fcfs-r1-s101
+      reason: "整段 p95 262.6 ms 已越 SLO(250)，1.2 rps 档本身就在线外；6 窗里 3 窗越线，不是正常基线"
+    - run: m-short-budget-r1-s101
+      reason: "同上，257.5 ms，3/6 窗越线"
+    - run: n-s101
+      reason: "passthrough 旧配置（服务侧 queue_wait p95 0.1 ms、无组批），与 fcfs/budget 架构不可比"
+    - run: m-mixed-*-r1-s101
+      reason: "mixed@1.2 rps 的 short 类 p95 已 375/404 ms，本身就击穿 SLO；交接单已标明不能当正常"
+
+# ---------------------------------------------------------------- 故障注入口径
+# 三类故障共用同一基座，只是坏在不同维度 —— 否则三类之间的 MTTD 不可比。
+injection:
+  # 中途切换：90 s 的 run 里，前 45 s 正常、后 45 s 故障。
+  # 为什么必须是中途切换：整段异常没有"故障发生时刻"，MTTD 就只能量到检测器自己跑得多快
+  # （detected_at - window_end 恒约等于 0），G4 的"MTTD 可出数"会名不副实。
+  # 中途切换额外白送 3 个故障前窗口，本身就是同一 run 内的正常对照。
+  mode: midrun_switch
+  duration_s: 90
+  discard_start_s: 6           # ceil(15 / 2.67)，PLAN §7 v2 规则
+  fault_onset_s: 45            # 预注册：第 45 秒切换
+  normal_windows_before_onset: 3   # [6,21) [21,36) [36,51) -> 前两个完整，第三个跨过 onset
+
+  base:
+    prompt_mix: short
+    arrival_rate_rps: 2.67
+    policy: fcfs
+    batch_target: 8
+    max_wait_ms: 50
+    # 基座选 short@2.67 而不是 mixed：S3 的 mixed 在 1.2 rps 就已 375 ms，
+    # 250 ms 的阈值对 mixed 无从谈起；short@2.67 的 213–228 ms 才有可测的余量。
+    reason: "short@2.67 是唯一既有 SLO 余量、又已在 S3 跑过 3 次的正常点"
+
+  classes:
+    f-arrival:
+      var: workload.arrival_rate_rps
+      from: 2.67
+      to: 4.0                    # pilot 定；规则见 rule
+      rule: "to 必须 > 实测服务容量（fcfs 2.97 / budget 3.50），使队列在故障段持续增长而非短暂抖动"
+      meas: 是否能被 short_ttft_p95_breach 或 service_queue_wait_p95_high 检出
+    f-len:
+      var: workload.prompt_mix
+      from: short
+      to: mixed                 # 故障段 50% 长请求（与 S3 的 mixed 档同比例）
+      rule: "长请求占比取 S3 mixed 档的既有比例，不新造混合比"
+      meas: 同 short 类 p95 是否被同批长请求的 prefill 拖高（S3 §4.4 的机制）
+    f-conc:
+      var: 服务侧并发上限（batcher.max_num_seqs）
+      from: 15
+      to: 8                      # pilot 定；规则见 rule
+      rule: "有效并发降到基座的一半左右，使到达率 2.67 超过降后容量"
+      # 为什么改服务侧而不是引擎 max_num_seqs：
+      #   max_num_seqs 是引擎启动参数，改它必须重启服务 -> SSE 全断、产生 error/still_queued，
+      #   那些失败会计入成功率分母，与"故障导致的失败"混在一起分不开。
+      #   组批权在服务层（D6/D8），有效并发上限本来就是组批器的 max_num_seqs，
+      #   热改它 = 真实地降低了这个系统的并发上限，且不改引擎参数、不打断在飞请求。
+      #   代价（报告必须写）：这不是"引擎容量上限下降"，批次边界校验不受影响
+      #   （引擎 15 > 服务 8，提交的批永远不会被引擎拆），但故障性质要如实描述。
+      caveat: "热改需要新增控制入口（S4 实现），且必须在 --dry-run 下可重建同一时刻"
+
+# ---------------------------------------------------------------- MTTD 口径
+# 两个数都要报，只报一个都是片面的。
+mttd:
+  detector_lag:
+    formula: "detected_at_ns - window_end_ns"
+    enforced_by: "incidents 表的 CHECK (detected_at_ns >= window_end_ns)"
+    meaning: "规则引擎在窗口关闭后多久跑完 —— 衡量的是实现，不是系统"
+    expected: "≈0（规则在窗口关闭时立即评估），这个数接近 0 不代表检测能力强"
+  onset_to_detect:
+    formula: "detected_at_ns - fault_onset_ns"
+    meaning: "真实 MTTD：故障发生到告警产生"
+    onset_source: "eval/ground_truth/<run_id>.json 的 fault_onset_ns"
+    note: |
+      fault_onset 是根因/注入信息，属 AGENT.md B.12 的标签，只存在 eval/ground_truth/ 下。
+      incidents 表不存这个字段（schema 里没有，也不加）；onset_to_detect 由 eval/ 下程序
+      join ground_truth 现算。src/p1/diag/ 与 src/p1/agent/ 里不许出现它。
+  reporting: "按故障类 × seed 报 min/median/max，n=3；样本只有 3 个，不报置信区间，只报散点"
+
+# ---------------------------------------------------------------- 对照实验（承自 v1）
+ablation:
+  p95_match_tolerance_pct: 10
+  p95_metric: short.ttft_ms.p95
+  note: "S5 混叠对照用，S4 不改"
