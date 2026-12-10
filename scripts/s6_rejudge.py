@@ -49,7 +49,8 @@ def rejudge(store: obsdb.ObsDB, run_id: str, spec: dict) -> dict | None:
     except RuntimeError as e:
         return {"run_id": run_id, "error": str(e)}
     seg = spec["timeline"]["segments"]
-    p95 = {k: execute.p95_of(series, wins, list(v)) for k, v in seg.items()}
+    evalw = {k: judge.eval_windows(spec, k) for k in seg}
+    p95 = {k: execute.p95_of(series, wins, evalw[k]) for k, v in seg.items()}
     inc = judge.incident_counts(store, run_id, spec, wins)
     if int(spec.get("version") or 1) >= 2:
         res = judge.judge_run(spec,

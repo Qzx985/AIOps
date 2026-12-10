@@ -27,16 +27,22 @@ from p1.run import Manifest  # noqa: E402
 _ok = 0
 _fail = 0
 
-# 本轮实测（conf/s6_v2.yaml::evidence.segments_p95_ms + 落库 incidents）
-# 后两个数是**越线窗数**（段内有告警行的不同窗口数），不是事件头数。
+# 本轮实测（conf/s6_v2.yaml::evidence + 落库 incidents）。
+# **undo 存两个数**：`undo_w6` 是判据用的（w6 稳态窗），`undo_pooled` 是 v1 口径（w5+w6）。
+# 两个都留着不是冗余：报告里的 24.9 / 3.5 / 29.8 / 36.8 是用池化值算的，
+# 丢了它，"v1 的结论可复现"这句话就验不了了 —— 而 v1 的结论是既成事实，不能因为 v2 换了口径就消失。
 MEASURED = {
-    #                     base    fault    after    undo    after越线窗 undo越线窗
-    "a-conc-s101":      (229.1,  509.5,   227.8,   654.1,  0,        1),
-    "a-conc-s103":      (224.2, 1171.4,   232.4,  1212.7,  0,        2),
-    "a-arrival-p17":    (221.8,  754.1,   230.6,  1018.1,  0,        2),
-    "a-arrival-p32":    (216.4,  488.4,   231.2,   708.3,  0,        2),
+    "a-conc-s101":      dict(base=229.1, fault=509.5,  after=227.8,
+                             undo_w6=675.4,  undo_pooled=654.1,  breach_after=0, breach_undo=1),
+    "a-conc-s103":      dict(base=224.2, fault=1171.4, after=232.4,
+                             undo_w6=1080.9, undo_pooled=1212.7, breach_after=0, breach_undo=2),
+    "a-arrival-p17":    dict(base=221.8, fault=754.1,  after=230.6,
+                             undo_w6=524.6,  undo_pooled=1018.1, breach_after=0, breach_undo=2),
+    "a-arrival-p32":    dict(base=216.4, fault=488.4,  after=231.2,
+                             undo_w6=908.4,  undo_pooled=708.3,  breach_after=0, breach_undo=2),
     # 负结果：处置段两个窗都在越线、after 也没回到基线
-    "a-len-p3":         (225.7,  796.9,  2141.0,  1806.9,  2,        2),
+    "a-len-p3":         dict(base=225.7, fault=796.9,  after=2141.0,
+                             undo_w6=725.2,  undo_pooled=1806.9, breach_after=2, breach_undo=2),
 }
 
 
@@ -55,9 +61,10 @@ def main() -> int:
 
     print("=== 1. 实测四组在 v2 下成立、在 v1 的撤销判据下两组不成立 ===")
     v2_results = {}
-    for run, (b, f, a, u, ic_a, ic_u) in MEASURED.items():
-        r = judge.judge_run(v2, base_p95=b, fault_p95=f, after_p95=a, breach_after=ic_a,
-                            undo_p95=u, breach_undo=ic_u)
+    for run, m in MEASURED.items():
+        r = judge.judge_run(v2, base_p95=m["base"], fault_p95=m["fault"],
+                            after_p95=m["after"], breach_after=m["breach_after"],
+                            undo_p95=m["undo_w6"], breach_undo=m["breach_undo"])
         v2_results[run] = r
     for run in ("a-conc-s101", "a-conc-s103", "a-arrival-p17", "a-arrival-p32"):
         r = v2_results[run]
@@ -74,25 +81,35 @@ def main() -> int:
           f"效果={r['effect']['verdict']}（{r['effect'].get('reason')}）"
           f" 撤销={r['undo']['verdict']}")
 
-    # v1 的撤销判据：|undo−fault|/mean ≤ 25%，四组里两组越线
+    # v1 的撤销判据：|undo−fault|/mean ≤ 25%，四组里两组越线。
+    # **必须用 undo_pooled**（v1 的段口径是 w5+w6），否则报告里的 24.9/3.5 复现不出来。
     v1_reg = {}
-    for run, (b, f, a, u, _ia, _iu) in MEASURED.items():
+    for run, m in MEASURED.items():
+        u, f = m["undo_pooled"], m["fault"]
         v1_reg[run] = abs(u - f) / ((u + f) / 2) * 100
     check("v1 的撤销回归在 p17/p32 上越 25%（这就是要改判据的原因）",
           v1_reg["a-arrival-p17"] > 25 and v1_reg["a-arrival-p32"] > 25,
           f"p17={v1_reg['a-arrival-p17']:.1f}% p32={v1_reg['a-arrival-p32']:.1f}%"
           f" s101={v1_reg['a-conc-s101']:.1f}% s103={v1_reg['a-conc-s103']:.1f}%")
+    check("用池化值复算，数字与 S6 报告逐位吻合（24.9/3.5/29.8/36.8）",
+          [round(v1_reg[k], 1) for k in ("a-conc-s101", "a-conc-s103",
+                                        "a-arrival-p17", "a-arrival-p32")]
+          == [24.9, 3.5, 29.8, 36.8],
+          f"{[round(v1_reg[k], 1) for k in ('a-conc-s101', 'a-conc-s103', 'a-arrival-p17', 'a-arrival-p32')]}")
     check("同一批数据在 v2 的撤销判据下 4/4 成立（换分母，不是放宽）",
           all(v2_results[r]["undo"]["verdict"] == judge.PASS
               for r in ("a-conc-s101", "a-conc-s103", "a-arrival-p17", "a-arrival-p32")))
 
     print("\n=== 2. 边界（闭区间）与阈值归属 ===")
-    r = judge.effect(v2, base_p95=200.0, after_p95=220.0, breach_after=0)
-    check("after 恰偏移 10% → 通过（判据写的是 <=）", r["verdict"] == judge.PASS,
+    r = judge.effect(v2, base_p95=200.0, after_p95=230.0, breach_after=0)
+    check("after 恰偏移 15% → 通过（判据写的是 <=）", r["verdict"] == judge.PASS,
+          f"offset={r['offset_pct']}% / 容差 {r['tolerance_pct']}%")
+    r = judge.effect(v2, base_p95=200.0, after_p95=230.2, breach_after=0)
+    check("after 偏移 15.1% → 不通过", r["verdict"] == judge.FAIL,
           f"offset={r['offset_pct']}%")
-    r = judge.effect(v2, base_p95=200.0, after_p95=220.2, breach_after=0)
-    check("after 偏移 10.1% → 不通过", r["verdict"] == judge.FAIL,
-          f"offset={r['offset_pct']}%")
+    r = judge.effect(v2, base_p95=200.0, after_p95=212.0, breach_after=0)
+    check("旧门槛 6% 的偏移现在仍通过（抬门槛没有让已有正结果变脸）",
+          r["verdict"] == judge.PASS, f"offset={r['offset_pct']}% ≤ 15%")
 
     r = judge.fault_valid(v2, base_p95=200.0, fault_p95=350.0)
     check("fault 恰 350 → 故障成立（绝对线在起作用）",
@@ -107,6 +124,44 @@ def main() -> int:
     check("撤销恰 1.5× 基线 → 成立", r["verdict"] == judge.PASS, f"{r['ratio_to_base']}×")
     r = judge.undo(v2, base_p95=200.0, undo_p95=299.0, breach_undo=1)
     check("撤销 1.495× → 不成立", r["verdict"] == judge.FAIL, f"{r['ratio_to_base']}×")
+
+    print("\n=== 2b. 评估窗：撤销只看 w6（w5 是过渡窗）===")
+    check("v2 的撤销评估窗 = [6]", judge.eval_windows(v2, "undo") == [6],
+          f"{judge.eval_windows(v2, 'undo')}")
+    check("其余段仍按段定义（after=[3,4] / fault=[1,2] / baseline=[0]）",
+          judge.eval_windows(v2, "after") == [3, 4]
+          and judge.eval_windows(v2, "fault") == [1, 2]
+          and judge.eval_windows(v2, "baseline") == [0])
+    import copy  # noqa: PLC0415
+
+    sp = copy.deepcopy(v2)
+    check("允许把评估窗扩回整段（[5,6] 是段内子集）",
+          judge.eval_windows(sp, "undo") == [6]
+          and judge.eval_windows({**sp, "judgement": {**sp["judgement"],
+                                 "undo": {**sp["judgement"]["undo"], "eval_windows": [5, 6]}}},
+                                 "undo") == [5, 6])
+    bad = {**sp, "judgement": {**sp["judgement"],
+                               "undo": {**sp["judgement"]["undo"], "eval_windows": [7]}}}
+    try:
+        judge.eval_windows(bad, "undo")
+        check("评估窗跑到段外（[7]）被拒", False, "竟然没抛")
+    except ValueError as e:
+        check("评估窗跑到段外（[7]）被拒", True, str(e)[:58])
+    empty = {**sp, "judgement": {**sp["judgement"],
+                                 "undo": {**sp["judgement"]["undo"], "eval_windows": []}}}
+    try:
+        judge.eval_windows(empty, "undo")
+        check("空评估窗被拒（那一段就没判据了）", False, "竟然没抛")
+    except ValueError as e:
+        check("空评估窗被拒（那一段就没判据了）", True, str(e)[:58])
+
+    # 这一条是本节的要害：同一份数据，换窗能**翻结论**，所以窗口径必须进预注册、进账本
+    r_w5 = judge.undo(v2, base_p95=229.1, undo_p95=228.0, breach_undo=1)
+    r_w6 = judge.undo(v2, base_p95=229.1, undo_p95=675.4, breach_undo=1)
+    check("同一份撤销数据，用 w5(228) 判 = 不成立、用 w6(675) 判 = 成立 —— 换窗会翻结论",
+          r_w5["verdict"] == judge.FAIL and r_w6["verdict"] == judge.PASS,
+          f"w5 {r_w5['ratio_to_base']}× fail ／ w6 {r_w6['ratio_to_base']}× pass；"
+          f"这正是 w5 不能评的理由")
 
     print("\n=== 3. 「判不了」不许坍缩成「不通过」 ===")
     r = judge.effect(v2, base_p95=200.0, after_p95=210.0, breach_after=None)

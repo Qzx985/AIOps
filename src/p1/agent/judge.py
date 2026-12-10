@@ -52,6 +52,38 @@ def _num(x: Any) -> float | None:
     return v
 
 
+def eval_windows(spec: dict[str, Any], segment: str) -> list[int]:
+    """该段**评估用**的窗口。默认 = 段定义；`judgement.<段>.eval_windows` 给了就用它。
+
+    为什么需要"段"和"评估窗"两个概念：撤销段的第一个窗（w5）是**过渡窗** ——
+    撤销在 81 s 生效，队列刚从"处置把积压排空"的状态开始重新累积，15 s 往往不够积压起来。
+    `a-conc-s101` 的 w5 = 228 ms（1.00× 基线，看起来完全健康）、w6 = 675 ms（2.95×）。
+    把两者池化，等于**用一个"撤销还没发作"的窗去证明"撤销生效了"**。
+
+    所以：段的定义不动（D-35 / `timeline.segments.undo: [5, 6]`），
+    只把"拿哪几个窗算水平"收窄到 w6 —— 与 S4 的"残窗不评"同一条理由：不拿过渡态当稳态。
+
+    与事件判据不对称是有意的，见 `conf/s6_v2.yaml::judgement.undo.why_events_stay_segment_wide`。
+    """
+    seg = [int(x) for x in spec["timeline"]["segments"][segment]]
+    j = (spec.get("judgement") or {}).get(segment) or {}
+    w = j.get("eval_windows")
+    # 区分"没配"（None → 用整段）与"配了空"（[] → 报错）。
+    # 用 `if not w` 一把抓会把"配了个空列表"静默变成"用整段"——
+    # 配置写错了却照常生效，是本项目最忌讳的那类安静错误。
+    if w is None:
+        return seg
+    out = [int(x) for x in w]
+    if not out:
+        raise ValueError(f"{segment}.eval_windows 不能为空：那一段就没有判据了")
+    extra = [x for x in out if x not in seg]
+    if extra:
+        raise ValueError(
+            f"{segment}.eval_windows 里有不属于该段的窗 {extra}（段是 {seg}）："
+            f"评估窗只能是段内子集，扩到段外等于改了时段结构（D-35 不重开）")
+    return out
+
+
 def fault_valid(spec: dict[str, Any], base_p95: float | None,
                 fault_p95: float | None) -> dict[str, Any]:
     """故障是否真的成立。不成立就不判效果——"没坏过"不能写成"治好了"。"""

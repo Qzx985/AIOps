@@ -274,7 +274,10 @@ def _observe_v2(store: Any, action_id: str, run_id: str, *,
                            f"（当前 {(str(st['status']) if st else '???')}）")
 
     series, wins = series_from_db(store, run_id)
-    p95 = {k: p95_of(series, wins, list(v)) for k, v in seg.items()}
+    # p95 用**评估窗**（撤销段只看 w6，w5 是过渡窗）；事件仍按整段，理由见
+    # conf/s6_v2.yaml::judgement.undo.why_events_stay_segment_wide
+    evalw = {k: judge.eval_windows(spec, k) for k in seg}
+    p95 = {k: p95_of(series, wins, evalw[k]) for k in seg}
     inc = judge.incident_counts(store, run_id, spec, wins)
 
     min_n = int(spec["prerequisites"]["min_samples"])
@@ -304,6 +307,9 @@ def _observe_v2(store: Any, action_id: str, run_id: str, *,
         "n": n,
         "incidents": inc,
         "segments": {k: list(v) for k, v in seg.items()},
+        # 评估窗必须进账本：同一段"按 w5+w6 算"与"只看 w6 算"会给出不同的数，
+        # 不写清楚就事后分不清这条 observed 是按哪个口径落的。
+        "eval_windows": evalw,
         "judgement": res,
         # 与 v1 行的字段对齐：查账的人不该为了一个键名去学两套 schema
         "p95_baseline_ms": None if p95["baseline"][0] is None else round(p95["baseline"][0], 1),
