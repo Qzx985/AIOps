@@ -95,7 +95,20 @@ def _incident(store: Any, incident_id: str) -> Any:
 
 def build_proposal(store: Any, ins: instruct.Instruction,
                    spec: dict[str, Any] | None = None) -> dict[str, Any]:
-    """指令 → 提案 dict（三件套 + 执行参数）。拒绝时抛 ProposalRefused。"""
+    """指令 → 提案 dict（三件套 + 执行参数）。拒绝时抛 ProposalRefused。
+
+    **证据 run 与执行 run 不是同一个，这是设计而不是将就**：
+    提案必须能在"处置那一跑开始之前"就被批准（D-38 要求先批准后执行），
+    所以它只能基于**已经发生过的那次同类故障**（f-conc-s101 的告警）出方案，
+    而实际执行发生在下一次同类故障（a-conc-s101）的 51 s。
+
+    由此三条口径：
+    - 基线取告警那个 run 的 w0（"上一次同类故障前的正常水平"）；
+    - `from` 是**预测值**（上一次故障时的生效配置），执行时以服务返回的 old 为准，
+      并写进 config_changes；
+    - 目标版本标签只标识**配置状态**（`v-<key>-<value>`），不绑 run——
+      否则批准时就得知道未来那个 run 的 id，等于把顺序倒过来。
+    """
     spec = spec or load_spec()
     acts = spec["actions"]
     cause_map = {k: v for k, v in acts["cause_map"].items() if v}
@@ -143,7 +156,8 @@ def build_proposal(store: Any, ins: instruct.Instruction,
     sample_ids = list(ev.get("affected_request_ids") or [])[:3]
 
     key, to_val, old_val = _action_params(store, run_id, ins, acts)
-    target_version = f"v-{run_id}-{key}-{to_val}"
+    # 只标识配置状态，不绑 run：批准发生在执行之前（见 docstring 末三条口径）
+    target_version = f"v-{key}-{to_val}"
     window_s = _observe_window_s(spec)
 
     proposal = {

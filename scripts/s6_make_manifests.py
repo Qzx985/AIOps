@@ -1,0 +1,195 @@
+"""生成 S6 处置组 manifest（`a-{conc|arrival|len}-s{101,102}`）。
+
+时段结构来自 `conf/s6.yaml::timeline`（预注册）：
+
+    duration 111 = 6 + 7×15 → 7 个整窗、无残窗
+    w0 [6,21) 基线 ｜ w1-w2 [21,51) 故障 ｜ w3-w4 [51,81) 处置 ｜ w5-w6 [81,111) 撤销
+
+manifest 里写三样东西，都不含"这次变更属于哪类故障"（B.12）：
+
+1. `workload.phases` / `config_changes` —— 故障的**中性调度**（第 21 s 换脸）；
+2. `action_plan` —— 第 51 s 执行 apply、第 81 s 执行 undo；
+3. `notes` —— 中性描述。
+
+`action_plan` 里**只写 action_id**，不写要改什么：改什么只能从账本读，
+这样"批准"才是执行的前提（ADR 0007 D-38）。
+
+用法：
+
+    python scripts/s6_make_manifests.py --class conc --seeds 101 102
+    python scripts/s6_make_manifests.py --class conc --seeds 101 --dry-run
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO / "src"))
+
+RUNS = REPO / "conf" / "runs"
+GT = REPO / "eval" / "ground_truth"
+BASE_RATE = 2.67
+ONSET_S = 21.0
+ACTION_AT_S = 51.0
+UNDO_AT_S = 81.0
+DURATION_S = 111.0
+DISCARD_S = 6.0
+
+# 每类的故障换脸方式（中性调度）。基座槽位见 conf/s6.yaml::actions.*.base_slots
+CLASSES = {
+    "conc": {
+        "phases": [(0.0, BASE_RATE)],
+        "changes": [(ONSET_S, "max_num_seqs", 8)],
+        "base_slots": 15,
+        "fault_desc": "第 21 s 起服务侧并发上限下调",
+        "action_type": "restore_config",
+        "action_desc": "第 51 s 起把并发上限调回基座",
+        "undo_desc": "第 81 s 起撤销那次恢复（调回下调值）",
+    },
+    "arrival": {
+        "phases": [(0.0, BASE_RATE), (ONSET_S, 5.0)],
+        "changes": [(0.5, "max_num_seqs", 10)],   # 基座 10：给"调容量"留方向
+        "base_slots": 10,
+        "fault_desc": "第 21 s 起到达率阶跃到 5.0 rps",
+        "action_type": "resize_capacity",
+        "action_desc": "第 51 s 起把并发上限上调到 15",
+        "undo_desc": "第 81 s 起撤销那次上调（调回 10）",
+    },
+    "len": {
+        "phases": [(0.0, BASE_RATE), (ONSET_S, BASE_RATE)],
+        "changes": [],
+        "base_slots": 15,
+        "fault_desc": "第 21 s 起输入从纯短切成长短混合",
+        "action_type": "isolate_long",
+        "action_desc": "第 51 s 起长请求转独立队列",
+        "undo_desc": "第 81 s 起并回单队列",
+    },
+}
+
+HEADER = """\
+# {run_id}.yaml — S6 处置组（seed={seed}）
+#
+# 本文件由 scripts/s6_make_manifests.py 生成，参数来自 conf/s6.yaml::timeline/actions。
+# 只声明"第 21 s 换脸、第 51 s 执行某个已批准动作、第 81 s 撤销"，
+# 不写这次变更属于哪类故障 —— 那层信息在 eval/ground_truth/（AGENT.md B.12）。
+# 预注册：必须在跑之前 commit（make run 拒脏 conf）。
+# 一个 run_id 只跑一次，改任何参数 = 新 run_id（AGENT.md B.5）。
+"""
+
+
+def phases_block(rates: list[tuple[float, float]], mix_switch: bool) -> str:
+    out = []
+    for i, (s, r) in enumerate(rates):
+        mix = "mixed" if (mix_switch and i > 0) else "short"
+        out.append(f"  - start_s: {s:g}\n    arrival_rate_rps: {r:g}\n    prompt_mix: {mix}")
+    return "\n".join(out)
+
+
+def changes_block(changes: list[tuple[float, str, int]]) -> str:
+    if not changes:
+        return ""
+    lines = ["config_changes:"]
+    for at, key, val in changes:
+        lines += [f"- at_s: {at:g}", f"  key: {key}", f"  value: {val}"]
+    return "\n".join(lines) + "\n"
+
+
+def plan_block(run_id: str) -> str:
+    apply_id, undo_id = f"{run_id}|apply", f"{run_id}|undo"
+    return ("action_plan:\n"
+            f"- at_s: {ACTION_AT_S:g}\n  action_id: '{apply_id}'\n"
+            f"- at_s: {UNDO_AT_S:g}\n  action_id: '{undo_id}'\n"
+            f"  undo_of: '{apply_id}'\n")
+
+
+def notes(cls: dict, seed: int) -> str:
+    return (f"S6 处置组，seed={seed}。\n\n"
+            f"  基座：short@{BASE_RATE:g} rps / fcfs / batch_target=8 / max_wait=50 / "
+            f"并发上限 {cls['base_slots']}。\n"
+            f"  {cls['fault_desc']}；{cls['action_desc']}；{cls['undo_desc']}。\n"
+            f"  变更与动作的中性调度见 phases / config_changes / action_plan；\n"
+            f"  变更性质不在本文件里记录（AGENT.md B.12）。\n\n"
+            f"  时段：duration {DURATION_S:g}s，稳态窗扣掉 discard {DISCARD_S:g}s 后 7 个整窗；\n"
+            f"  w0 基线 ｜ w1-w2 故障 ｜ w3-w4 处置 ｜ w5-w6 撤销（conf/s6.yaml::timeline）。\n\n"
+            f"  action_plan 里只写 action_id，改什么只能从账本读；\n"
+            f"  开跑前必须两个 action 都已在账本里 approved（ADR 0007 D-38）。")
+
+
+def write(run_id: str, seed: int, name: str, cls: dict, dry: bool) -> None:
+    text = HEADER.format(run_id=run_id, seed=seed) + "\n" + (
+        f"run_id: {run_id}\n"
+        "policy: fcfs\n"
+        f"seed: {seed}\n"
+        "workload:\n"
+        "  prompt_mix: short\n"
+        f"  arrival_rate_rps: {BASE_RATE:g}\n"
+        f"  duration_s: {DURATION_S:g}\n"
+        "  max_tokens: 64\n"
+        "  max_in_flight: 512\n"
+        "  long_ratio: 0.0\n"
+        f"  discard_start_s: {DISCARD_S:g}\n"
+        "  phases:\n"
+        f"{phases_block(cls['phases'], mix_switch=(name == 'len'))}\n"
+        "policy_config:\n"
+        "  max_wait_ms: 50\n"
+        "  batch_target: 8\n"
+        "service_config: conf/service/pinned-kv.yaml\n"
+        "model_revision: b968826d9c46dd6066d109eabc6255188de91218\n"
+        "engine: vllm 0.34.0\n"
+        f"{changes_block(cls['changes'])}"
+        f"{plan_block(run_id)}"
+        f"notes: '{notes(cls, seed)}'\n")
+    p = RUNS / f"{run_id}.yaml"
+    if dry:
+        print(f"--- {p.name} ---\n{text}")
+    else:
+        p.write_text(text, encoding="utf-8")
+        print(f"[write] {p.relative_to(REPO)}")
+
+    # 两分法（D-27）：manifest 只写中性调度，类别只进 ground truth
+    gt = {
+        "run_id": run_id, "label_version": 1,
+        "fault_class": f"a-{name}", "fault_dim": {
+            "conc": "batcher.max_num_seqs", "arrival": "workload.arrival_rate_rps",
+            "len": "workload.prompt_mix"}[name],
+        "fault_onset_s": ONSET_S,
+        "fault_onset_ref": "runs.load_t0_ns + fault_onset_s * 1e9",
+        "window_s": 15.0, "window_mode": "non_overlapping", "seed": seed,
+        "injected": {
+            "phases": [{"start_s": s, "arrival_rate_rps": r,
+                        "prompt_mix": ("mixed" if (name == "len" and i > 0) else "short")}
+                       for i, (s, r) in enumerate(cls["phases"])],
+            "config_changes": [{"at_s": a, "key": k, "value": v}
+                               for a, k, v in cls["changes"]],
+        },
+        "remediation": {"apply_at_s": ACTION_AT_S, "undo_at_s": UNDO_AT_S,
+                        "action_type": cls["action_type"]},
+        "strength_rule": f"{cls['fault_desc']}；处置= {cls['action_desc']}",
+        "expected_signal": "故障段 P95 上升 → 处置段回落 → 撤销段回到故障段水平",
+        "readable_by": "只有 eval/ 下程序（AGENT.md B.12）",
+        "created_at": "2026-12-10T17:20:00+08:00",
+    }
+    if not dry:
+        gp = GT / f"{run_id}.json"
+        gp.write_text(json.dumps(gt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        print(f"[truth] {gp.relative_to(REPO)}")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--class", dest="klass", required=True, choices=sorted(CLASSES))
+    ap.add_argument("--seeds", nargs="+", type=int, default=[101, 102])
+    ap.add_argument("--dry-run", action="store_true")
+    args = ap.parse_args()
+    for seed in args.seeds:
+        write(f"a-{args.klass}-s{seed}", seed, args.klass, CLASSES[args.klass],
+              args.dry_run)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

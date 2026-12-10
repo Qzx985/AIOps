@@ -59,6 +59,12 @@ MANIFEST_KEYS = {
     # S4：运行中要执行的中性调度。见下方 CONFIG_CHANGE_KEYS 的说明——
     # 这里刻意不叫 fault_*，manifest 是 run.py（src/p1）读的，不许带根因标签（B.12）。
     "config_changes",
+    # S6：到点执行的**已批准**处置动作 `[{at_s, action_id, undo_of?}]`。
+    # 与 config_changes 的区别不在形状，而在**合法性来源**：config_changes 的凭据是
+    # manifest 哈希（预注册），action_plan 的凭据是账本里的 approved 行（人工闸门）。
+    # 所以这里只写"第 at_s 秒执行哪个 action_id"，不写它要改什么——
+    # 改什么只能从账本读，这样"批准"才真的是执行的前提（ADR 0007 D-38）。
+    "action_plan",
 }
 # 策略参数（S2）：与 policy 一起预注册，跑完不许改。
 # max_wait 决定"等待"与"填充"的权衡，放在服务配置里会让它躲过 manifest 哈希，
@@ -117,6 +123,8 @@ class Manifest:
     # S4：None 表示单相位（= S3 及之前的行为）
     phases: list[lg.Phase] | None = None
     config_changes: list[dict[str, Any]] = field(default_factory=list)
+    # S6：到点执行的已批准处置动作
+    action_plan: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def fault_phase_start_s(self) -> float | None:
@@ -155,6 +163,7 @@ class Manifest:
         phases = _parse_phases(wl.get("phases"), p)
         changes = _parse_config_changes(raw.get("config_changes"), p)
         _check_changes_vs_policy(str(raw["policy"]), changes, p)
+        plan = _parse_action_plan(raw.get("action_plan"), p)
         return cls(
             run_id=str(raw["run_id"]),
             policy=str(raw["policy"]),
@@ -181,6 +190,7 @@ class Manifest:
             path=p,
             phases=phases,
             config_changes=changes,
+            action_plan=plan,
         )
 
 
@@ -267,6 +277,57 @@ def _check_changes_vs_policy(policy: str, changes: list[dict[str, Any]], p: Path
                     f"policy=budget 时不许热改 token_budget（at_s={ch['at_s']:g}）："
                     f"它是 budget 臂的生效参数，改它就是真故障，不是「无关变更」"
                     f"（conf/s5.yaml::unrelated_change.guard）（{p}）")
+
+
+ACTION_PLAN_KEYS = {"at_s", "action_id", "undo_of"}
+
+
+def _parse_action_plan(raw: Any, p: Path) -> list[dict[str, Any]]:
+    """manifest.action_plan → `[{at_s, action_id, undo_of}]`。
+
+    这里只校验形状。**动作的内容与合法性都不在这里**：
+    改什么写在账本的 `proposal_json` 里，能不能改看账本的 `approved` 行。
+    manifest 只是"什么时候执行"，凭据是预注册哈希；执行凭据是人工批准（D-38）。
+    """
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError(f"action_plan 必须是列表（{p}）")
+    out: list[dict[str, Any]] = []
+    for i, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise ValueError(f"action_plan[{i}] 必须是映射（{p}）")
+        unknown = set(item) - ACTION_PLAN_KEYS
+        if unknown:
+            raise ValueError(f"action_plan[{i}] 有未知键 {sorted(unknown)}（{p}）")
+        if "at_s" not in item or "action_id" not in item:
+            raise ValueError(f"action_plan[{i}] 缺 at_s / action_id（{p}）")
+        out.append({"at_s": float(item["at_s"]), "action_id": str(item["action_id"]),
+                    "undo_of": (None if item.get("undo_of") is None
+                                else str(item["undo_of"]))})
+    prev = -1.0
+    for i, item in enumerate(out):
+        if item["at_s"] <= prev:
+            raise ValueError(f"action_plan 必须按 at_s 严格递增（第 {i} 项）（{p}）")
+        if item["at_s"] <= 0:
+            raise ValueError(f"action_plan[{i}].at_s 必须 > 0（{p}）")
+        if item["undo_of"] == item["action_id"]:
+            raise ValueError(f"action_plan[{i}]: 撤销动作不能同时是被撤销的动作（{p}）")
+        prev = item["at_s"]
+    return out
+
+
+def check_actions_approved(store: obsdb.ObsDB, man: "Manifest") -> None:
+    """开跑前的硬闸门：计划里的每个 action_id 都必须是 `approved`。
+
+    为什么放在**开跑前**而不是执行时：等到 51 s 才发现没批准，这个 run 已经跑了
+    一半，前半段的数据白烧；而且"跑到一半被闸门拦下"会写在 `failed` 行里，
+    看起来像"处置失败"，其实是"根本没批准"。前置检查让这两种情况分开。
+    """
+    from p1.agent import gate  # noqa: PLC0415
+
+    for item in man.action_plan:
+        gate.require_approved(store, item["action_id"])
 
 
 # ============================================================================
@@ -851,6 +912,44 @@ async def apply_config_changes(man: Manifest, base_url: str, store: obsdb.ObsDB,
     return out
 
 
+async def apply_action_plan(man: Manifest, base_url: str, store: obsdb.ObsDB,
+                            t0_ns: int) -> list[dict[str, Any]]:
+    """到点执行 manifest 里声明的**已批准**处置动作（S6）。
+
+    与 `apply_config_changes` 的分工很清楚：
+
+    - `apply_config_changes` 的凭据是 **manifest 哈希**（预注册），它不知道"批准"这回事；
+    - `apply_action_plan` 的凭据是 **账本里的 approved 行**（人工闸门），
+      它不读 manifest 里的参数 —— 改什么只从账本读。
+
+    所以这两条路径**不能合并**：合并等于让"预注册"与"人工批准"共用一个入口，
+    而两者失效时的后果完全不同（前者是跑错实验，后者是动错系统）。
+
+    每一步在 `execute.apply` 之前都会再过一次闸门。开跑前已经查过
+    （`check_actions_approved`），这里是第二道：检查与执行之间隔着几十秒，
+    人可能在这段时间里撤回批准（写一行 rejected），第二道闸门让撤回真的生效。
+    """
+    from p1.agent import execute  # noqa: PLC0415
+
+    out: list[dict[str, Any]] = []
+    for item in man.action_plan:
+        target = t0_ns + int(round(item["at_s"] * timing.NS_PER_S))
+        while True:
+            d = target - time.perf_counter_ns()
+            if d <= 0:
+                break
+            await asyncio.sleep((d - 50_000_000) / timing.NS_PER_S if d > 50_000_000
+                                else min(d, 5_000_000) / timing.NS_PER_S)
+        res = execute.apply(store, item["action_id"], base_url, run_id=man.run_id,
+                            actor="agent:s6", undo_of=item["undo_of"])
+        out.append({"at_s": item["at_s"], **res})
+        print(f"[action] {item['action_id']}: {res['key']} {res['old']} -> {res['new']}"
+              f"（计划 {item['at_s']:g}s，实际偏 "
+              f"{(res['applied_ns'] - target) / timing.NS_PER_MS:+.1f} ms"
+              + ("；撤销" if item["undo_of"] else "") + "）", flush=True)
+    return out
+
+
 def run_once(man: Manifest, *, db_path: Path, skip_guard: bool = False,
              allow_dirty: bool = False) -> int:
     if not skip_guard:
@@ -905,8 +1004,11 @@ def run_once(man: Manifest, *, db_path: Path, skip_guard: bool = False,
         warmup_count=(WARMUP_N if man.policy == "passthrough" else cfg.max_num_seqs),
         notes=man.notes.strip() or None,
     )
+    # S6：处置动作必须**开跑前**就是 approved（ADR 0007 D-38）。
+    # 放在 start_run 之前：没批准就不该占掉一个 run_id 与一次 GPU 机时。
+    if man.action_plan:
+        check_actions_approved(store, man)
     store.start_run(spec)
-
     log_path = REPO / "artifacts/logs/runs" / f"{man.run_id}.service.log"
     proc = None
     mem_proc = None
@@ -922,7 +1024,8 @@ def run_once(man: Manifest, *, db_path: Path, skip_guard: bool = False,
                              token_budget=(man.token_budget
                                            if man.policy == "budget" else None),
                              # S4：只有声明了 config_changes 的 run 才开这个入口
-                             admin_limit=bool(man.config_changes))
+                             # S6：处置动作也走同一个入口，所以 action_plan 也要开
+                             admin_limit=bool(man.config_changes or man.action_plan))
         print(f"[service] pid={proc.pid} 启动中，日志 {log_path}", flush=True)
         health = wait_ready(base_url, proc, log_path)
         print(f"[service] ready，startup={health.get('startup_seconds')}s", flush=True)
@@ -946,32 +1049,41 @@ def run_once(man: Manifest, *, db_path: Path, skip_guard: bool = False,
         store.set_load_t0(man.run_id, loop.t0_ns)
         t0 = time.time()
 
-        async def _drive() -> tuple[list[Any], list[dict[str, Any]]]:
-            """发车与"到点改配置"并行跑。
+        async def _drive() -> tuple[list[Any], list[dict[str, Any]], list[dict[str, Any]]]:
+            """发车、到点改配置、到点执行处置 —— 三者并行。
 
-            两者必须同时起：变更的 at_s 是相对 load_t0 的，晚起就等于整体后移。
-            发车先抛异常时要把变更任务取消掉，否则它会一直睡到 45 s 才醒，
+            必须同时起：变更与动作的 at_s 都是相对 load_t0 的，晚起就等于整体后移。
+            发车先抛异常时要把另外两个任务取消掉，否则它们会一直睡到 45/51 s 才醒，
             白占一段时间还可能在服务已经停掉之后去打端口。
             """
             load_task = asyncio.create_task(loop.run())
             chg_task = (asyncio.create_task(apply_config_changes(
                 man, base_url, store, loop.t0_ns, spec.manifest_sha256))
                 if man.config_changes else None)
+            act_task = (asyncio.create_task(apply_action_plan(
+                man, base_url, store, loop.t0_ns))
+                if man.action_plan else None)
             try:
                 loaded = await load_task
                 changes = await chg_task if chg_task is not None else []
+                actions = await act_task if act_task is not None else []
             except BaseException:
-                if chg_task is not None:
-                    chg_task.cancel()
-                    await asyncio.gather(chg_task, return_exceptions=True)
+                for t in (chg_task, act_task):
+                    if t is not None:
+                        t.cancel()
+                await asyncio.gather(*[t for t in (chg_task, act_task) if t is not None],
+                                     return_exceptions=True)
                 raise
-            return loaded, changes
+            return loaded, changes, actions
 
-        results, changes = asyncio.run(_drive())
+        results, changes, actions = asyncio.run(_drive())
         print(f"[load] {len(results)} 条，{time.time() - t0:.1f}s，{loop.counts()}"
               f"，稳态窗口丢弃前 {man.discard_start_s:g}s", flush=True)
         if man.config_changes:
             print(f"[change] 共执行 {len(changes)} 条配置变更（已落 config_changes 表）",
+                  flush=True)
+        if man.action_plan:
+            print(f"[action] 共执行 {len(actions)} 条处置动作（账本见 actions 表）",
                   flush=True)
 
         rows = []

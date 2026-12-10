@@ -45,12 +45,44 @@ def show(ins: instruct.Instruction, prop: dict, *, action_id: str | None) -> Non
     print(f"  证据：{refs['diagnosis_id']}；请求 {refs['request_ids']}")
 
 
+def invert(spec: dict, apply_prop: dict, *, action_id: str,
+           undo_action_id: str) -> dict:
+    """由正向方案的参数生成**撤销方案**（from↔to 取逆）。
+
+    为什么撤销也要一份独立提案：撤销本身是一次配置变更（B.15），
+    它同样要人批准（D-38）。把"回滚方案"从原提案的一段文字，落成一条可批准的
+    动作，这样"批准了什么"和"执行了什么"才能对上。
+    """
+    p = apply_prop["params"]
+    key, frm, to = p["config_key"], p["from"], p["to"]
+    return {
+        "impact": f"撤销 {action_id}：{key} {to}→{frm}（把系统放回处置前的状态）",
+        "expected_gain": (
+            f"撤销的目的不是改善，而是**回到处置前**：预期 {key}={frm} 后，"
+            f"short ttft p95 回到故障段水平（容差 "
+            f"{spec['judgement']['undo']['tolerance_pct']}%），且不再新发告警"),
+        "rollback": (f"撤销的撤销 = 再执行一次 {action_id}；若撤销失败，"
+                     f"按 conf/s6.yaml::judgement.undo 记一条 failed 并停止后续动作"),
+        "params": {**{k: v for k, v in p.items() if k in
+                      ("config_key", "observe_window_s", "run_id", "cause")},
+                   "action_type": "restore_config",
+                   "from": to, "to": frm,
+                   "target_config_version": f"v-{key}-{frm}",
+                   "undo_of": action_id},
+        "evidence_refs": dict(apply_prop.get("evidence_refs") or {},
+                              inverted_from=action_id),
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("instruction", nargs="?", help="<incident_id> <action_type> [k=v ...]")
     ap.add_argument("--sweep", action="store_true", help="扫所有可提案诊断")
     ap.add_argument("--write", action="store_true")
     ap.add_argument("--actor", default="agent:s6", help="提议人（必须是 agent:*）")
+    ap.add_argument("--action-id", help="显式指定 action_id（manifest 的 action_plan 要引用它）")
+    ap.add_argument("--invert-of", help="给某个已存在的动作生成撤销方案（参数取逆）")
+    ap.add_argument("--invert-to", help="撤销方案的 action_id（配 --invert-of）")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
 
@@ -58,6 +90,30 @@ def main() -> int:
     ok = refused = 0
 
     with obsdb.ObsDB() as store:
+        # ------------------------------------------------------------ 撤销方案
+        if args.invert_of:
+            if not args.invert_to:
+                ap.error("--invert-of 要配 --invert-to（撤销动作的 action_id）")
+            row = store.conn.execute(
+                "SELECT proposal_json, action_type FROM actions "
+                "WHERE action_id=? AND seq=0", (args.invert_of,)).fetchone()
+            if row is None:
+                print(f"[拒绝] {args.invert_of} 没有提议行，无从取逆")
+                return 3
+            prop = invert(spec, json.loads(row["proposal_json"]),
+                          action_id=args.invert_of, undo_action_id=args.invert_to)
+            ins = instruct.Instruction(incident_id="", action_type="restore_config")
+            show(ins, prop, action_id=args.invert_to)
+            if not args.write:
+                print("\n（未写库；加 --write 落成 proposed 行）")
+                return 0
+            store.append_action(action_row(
+                action_id=args.invert_to, seq=0, ts_ns=_now(store), status="proposed",
+                action_type="restore_config", actor=args.actor,
+                proposal=prop).params())
+            print(f"\n[db] 已落 proposed：{args.invert_to}")
+            return 0
+
         if args.sweep:
             rows = store.conn.execute(
                 "SELECT incident_id FROM incidents WHERE merged_into IS NULL "
@@ -93,7 +149,7 @@ def main() -> int:
             return 0
 
         if not args.instruction:
-            ap.error("给一条指令，或用 --sweep")
+            ap.error("给一条指令，或用 --sweep / --invert-of")
         try:
             ins = instruct.parse(args.instruction)
         except ValueError as e:
@@ -106,7 +162,7 @@ def main() -> int:
             print(f"[拒绝提案] {e}")
             return 3
 
-        action_id = args.instruction.split()[0] + "|" + ins.action_type
+        action_id = args.action_id or (args.instruction.split()[0] + "|" + ins.action_type)
         show(ins, prop, action_id=action_id)
         if not args.write:
             print("\n（未写库；加 --write 落成 proposed 行）")
@@ -115,12 +171,17 @@ def main() -> int:
             print("[拒绝] 提议人必须是 agent:*，人工只在 approve 阶段出现")
             return 2
         store.append_action(action_row(
-            action_id=action_id, seq=0, ts_ns=store.conn.execute(
-                "SELECT COALESCE(MAX(ts_ns),0) FROM actions").fetchone()[0] + 1,
+            action_id=action_id, seq=0, ts_ns=_now(store),
             status="proposed", action_type=ins.action_type, actor=args.actor,
             incident_id=ins.incident_id, proposal=prop).params())
         print(f"\n[db] 已落 proposed：{action_id}")
     return 0
+
+
+def _now(store: obsdb.ObsDB) -> int:
+    """账本时刻兜底：库里最大 ts + 1，保证单调（不与执行时刻混用）。"""
+    return int(store.conn.execute(
+        "SELECT COALESCE(MAX(ts_ns), 0) FROM actions").fetchone()[0]) + 1
 
 
 if __name__ == "__main__":

@@ -61,6 +61,7 @@ test:
 	$(PYTHON) scripts/s5_verify_rank.py
 	$(PYTHON) scripts/s6_verify_ledger.py
 	$(PYTHON) scripts/s6_verify_propose.py
+	$(PYTHON) scripts/s6_verify_plan.py
 
 # ---------------------------------------------------------------- 清理
 # 只删可重建的东西。观测库和 results/ 是实验记录，删了就没有第二次，
