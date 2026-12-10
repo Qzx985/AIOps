@@ -4,8 +4,9 @@
 > 用法：新开一个会话做开发，让它先读这两个文件，再看 §9 进度日志最后一行，就知道该接哪里。
 > 已完成阶段的报告见 `docs/reports/S0-stage-report.md`、`S1-stage-report.md`、`S2-stage-report.md`、`S3-stage-report.md`。
 > S2 的详细交接单 `docs/handoff/S2-handoff.md` 保留作流程物证（其 §5 的 gather 方案已被证伪，见 S2 报告 §4.1）。
+> **S4 开工看 `docs/handoff/S4-handoff.md`**（S3 交接单 `S3-handoff.md` 同样保留作物证）。
 
-**当前状态**：`S3 完成（G3 通过，tag g3；阶段报告见 docs/reports/S3-stage-report.md）` ｜ 最近更新 2026-12-09 ｜ **G2 已通过**（tag `g2`）
+**当前状态**：`S3 完成（G3 通过，tag g3；阶段报告见 docs/reports/S3-stage-report.md）` ｜ 最近更新 2026-12-10 ｜ **G3 已通过**（tag `g3`）
 
 ---
 
