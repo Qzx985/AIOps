@@ -1,0 +1,351 @@
+# conf/s5.yaml — S5 归因与混叠的预注册（AGENT.md B.10）
+#
+# 规则：本文件必须在**跑任何 c-* 正式数据、写任何 diagnoses 行之前** commit。
+# 之后只允许新增版本（s5_v2.yaml），不许原地修改。
+#
+# 这份文件回答三件事，都在看数据之前定死：
+#   1. 根因词表 + 打分规则（可复现、可审计，不是"看结果凑系数"）
+#   2. 混叠两组的机制、对齐口径、容差与定档程序
+#   3. "无关 config 变更"是哪个键、为什么它**可证明**无关
+#
+# 它不定义阈值：告警阈值仍然只来自 conf/slo_v3.yaml（S5 不许动它）。
+
+version: 1
+created_at: "2026-12-10"
+preregistered: true
+phase: S5
+supersedes: null
+
+provenance:
+  decisions_from: "S5 交接单 §5 的四件事，2026-12-10 由用户拍板（见 decisions）"
+  constants_from:
+    - "docs/reports/S4-stage-report.md §4.2（三类故障的类别级首报观测）"
+    - "docs/reports/S4-stage-report.md §8（known_gaps：贴线、error_rate 未激活、15 s 分辨率）"
+    - "conf/slo_v3.yaml::ablation（容差 10%、metric short.ttft_ms.p95）"
+  # 系数来源的诚实声明：下面 scoring.weights 里的数字是在**看过 S4 的类别级机制描述**
+  # （"arrival 抬到达率、len 抬长请求占比、conc 降并发上限"）之后凭物理直觉定的，
+  # 不是在 19 个事件的逐事件协变量上拟合出来的。S4 报告 §4.2 已公开每类首报观测，
+  # 因此"看过类别级信息"这件事无法避免；能保证的是：定系数时没有逐事件调参，
+  # 也没有为了提升正确率回头改系数。真正的无偏检验留给 S7 的 holdout（seed 901）。
+  no_per_event_tuning: true
+
+# ============================================================================
+# §1 四件事的拍板
+# ============================================================================
+
+decisions:
+  q1_ablation_reuse_f_runs: false
+  q1_reason: |
+    不能复用。现状 P95：f-arrival 首报窗 1673–2505 ms，f-conc 397–1628 ms，差 3–6 倍，
+    10% 容差不可能靠"挑"达成。而且 conc 臂强度已被物理卡死：
+    `batcher.set_max_num_seqs` 要求 `>= batch_target`，f-conc 用的 8 就等于 batch_target=8，
+    再往下必须同时降 batch_target —— 那就成了双因子，破坏 f-conc 的单因子性质。
+    所以只能把 burst 臂**弱化**重做。两臂各 3 seed，组名按 PLAN §6 的 c-burst / c-conc。
+
+  q2_align_metric_scope: fault_phase_full_windows_pooled
+  q2_reason: |
+    用"故障段全整窗、3 个 seed 池化"的 short.ttft p95 判定，不用整段 run 的 p95。
+    理由：两组正常前缀逐条相同（同一段序列），整段 p95 里 2/3 样本来自正常段，
+    会把 3 倍的故障段差距稀释成"差百分之几"的假对齐 —— 那正是交接单 §5 第 2 条警告的坑。
+    窗口口径也与检测器一致（slo_v3 本来就是 15 s 窗），对齐点和告警点看的是同一个数。
+    逐 seed 差值单列报，但不参与判定：单 seed 的窗级 p95 方差太大（S4 已吃过一次）。
+
+  q3_unrelated_key: policy_config.token_budget
+  q3_reason: |
+    fcfs 臂的 `Batcher._pack()` 第一行就是 `if self.policy != "budget": return ...`，
+    这个值在整条决策路径上**从未被读取**。所以"无关"不是我们猜的，是代码可以证明的：
+    改它，账本（config_changes）会有真实记录、真实生效时刻，下游零行为变化。
+    这是比"改 max_num_seqs 15→14"更强的设计 —— 后者会真实改变槽数，谈不上无关。
+    需要扩 `run.py::CONFIG_CHANGE_ALLOWED` 与 `/admin/limit`，并加一条硬断言：
+    **policy != budget 时才允许热改 token_budget**（对 budget 臂它是真参数，改了就是真因）。
+
+  q4_misdiagnosis_source: as_observed_then_priority
+  q4_reason: |
+    不编案例，按固定优先级从真实数据里取（见 §5 misdiagnosis_case）。
+    第一顺位是"真故障窗上排错根因"；若本轮数据里没有出现，就如实报"没有误诊"，
+    并用第二顺位的"证据不足"案例（primary_cause 为空）交付 G5 的"或"，
+    同时把混叠对上的可辨识性边界写清楚 —— 不许为了凑一个误诊案例去挑 seed。
+
+# ============================================================================
+# §2 协变量（诊断只看这些，全部来自公开表）
+# ============================================================================
+
+attribution:
+  engine_version: s5-rules-1
+  time_anchor: window_end_ns
+  # 诊断的时间锚点 = 窗口结束。只看 <= window_end_ns 的信息。
+  # 因果不许倒置：窗口结束之后才发生的变更，不能解释这个窗口的症状。
+
+  # 诊断允许读的表。**没有 runs.phases、没有 manifest、没有 ground truth**：
+  # manifest 的 phases 里写着 start_s=45 —— 那等于 onset，是根因标签（PLAN §7）。
+  # 从 phases 读到"45 s 换了负载"，归因就退化成读答案。
+  readable_tables: [requests, batches, config_changes, incidents, runs]
+  readable_runs_columns: [run_id, policy, duration_s, discard_start_s, load_t0_ns,
+                          prompt_mix, arrival_rate_rps]
+  # runs.arrival_rate_rps 是 manifest 顶层的**基座**值（2.67），不是相位值；
+  # 相位（2.67→6.0）只在 phases 里，不可读。
+  forbidden_inputs:
+    - "runs 的 manifest phases（含 start_s = onset）"
+    - "eval/ground_truth/ 的任何内容"
+    - "run_id 的字符串前缀（f-arrival-* 泄漏类别；诊断不得据前缀分支）"
+
+  cause_vocabulary:
+    - key: arrival_surge
+      label: 到达率阶跃上移（外部负载变化）
+      truth_class: [f-arrival, c-burst]
+    - key: input_length_shift
+      label: 输入长度分布右移（长请求占比上升）
+      truth_class: [f-len]
+    - key: concurrency_limit_drop
+      label: 服务侧并发上限被下调（max_num_seqs 生效值下降）
+      truth_class: [f-conc, c-conc]
+    - key: batch_tail_effect
+      label: 批内尾效应（批过大 / 批内 token 离散度高，prefill 主导）
+      truth_class: []        # 干扰项：本项目任何一类故障都不是它，但机制真实存在（PLAN D7）
+  null_cause_label: insufficient_evidence
+
+  baseline:
+    # 基线 = 稳态窗起点的前两个整窗（w0,w1），固定锚点，不做滑动。
+    # 只用过去的数据（<= 当前窗），天然满足"不许读未来"。
+    windows: [0, 1]
+    # w0/w1 自身做诊断时没有更早的基线 → 退化为"与自身比"，相关比值 = 1，
+    # 于是这些窗不会因为"负载上移"被误判（它们本来就是正常段）。
+    fallback: self
+
+  covariates:
+    - key: rps_ratio
+      formula: "(窗内 planned_ns 落窗的请求数 / 窗长) / (基线窗的同式中位数)"
+      source: requests
+      note: "只看 planned_ns：窗口是负载计划的属性（与 rules.py 同口径）"
+    - key: submitted_ratio
+      formula: "(窗内提交数 / 窗长) / (基线窗同式中位数)"
+      source: requests
+      note: "B.9：client_overflow 不算提交"
+    - key: long_share_delta_pp
+      formula: "窗内 long 占比(%) − 基线 long 占比(%)"
+      source: requests
+    - key: prompt_p95_ratio
+      formula: "窗内 prompt_tokens p95 / 基线窗 p95 的中位数"
+      source: requests
+    - key: batch_size_ratio
+      formula: "(窗内提交批的 mean(n_seqs)) / (基线窗同式中位数)"
+      source: batches
+      note: "按 submit_ns 归窗"
+    - key: batch_token_p95
+      formula: "窗内提交批的 sum_prompt_tokens p95"
+      source: batches
+    - key: batch_token_p95_ratio
+      formula: "窗内批 sum_prompt_tokens p95 / 基线窗同式中位数"
+      source: batches
+    - key: queue_p95
+      formula: "窗内 success 请求 service.queue_wait p95"
+      source: requests
+      note: "复用 timing.derive，公式只有一处（B.8）"
+    - key: queue_monotonic
+      formula: "queue_p95(本窗) > queue_p95(上一窗)"
+    - key: config_lowered_recent
+      formula: "存在 config_key=max_num_seqs 且 new<old 的变更，ts_ns ∈ [window_start−15s, window_end]"
+      source: config_changes
+    - key: config_flat
+      formula: "窗口内无任何 config_changes 行"
+      source: config_changes
+    - key: error_rate
+      formula: "失败数 / 提交数"
+      source: requests
+      note: |
+        S4 九组零失败 → 本轮该协变量恒 0，不携带信息，**不参与打分**。
+        登记在这里是为了说明"不是忘了它"，而是它没有区分力（交接单 §6 第 2 条）。
+
+  scoring:
+    clamp: [0.0, 1.0]
+    # 触发条件（阈值即定义，不许运行时另算）
+    terms:
+      rps_high:            {covariate: rps_ratio, op: ">=", value: 1.25}
+      rps_flat:            {covariate: rps_ratio, op: "between", value: [0.85, 1.15]}
+      submitted_high:      {covariate: submitted_ratio, op: ">=", value: 1.25}
+      long_share_up:       {covariate: long_share_delta_pp, op: ">=", value: 15.0}
+      len_flat:            {covariate: long_share_delta_pp, op: "abs_lt", value: 5.0}
+      prompt_p95_up:       {covariate: prompt_p95_ratio, op: ">=", value: 1.20}
+      batch_size_down:     {covariate: batch_size_ratio, op: "<=", value: 0.75}
+      batch_size_up:       {covariate: batch_size_ratio, op: ">=", value: 1.30}
+      batch_token_p95_high: {covariate: batch_token_p95, op: ">=", value: 2048.0}
+      batch_token_up:      {covariate: batch_token_p95_ratio, op: ">=", value: 1.20}
+      config_lowered_recent: {covariate: config_lowered_recent, op: "is_true", value: null}
+      config_flat:         {covariate: config_flat, op: "is_true", value: null}
+    weights:
+      arrival_surge:
+        rps_high: 0.55
+        submitted_high: 0.20
+        len_flat: 0.10
+        config_flat: 0.10
+        batch_token_p95_high: -0.15
+      input_length_shift:
+        long_share_up: 0.55
+        prompt_p95_up: 0.20
+        rps_flat: 0.10
+        batch_token_up: 0.10
+        config_lowered_recent: -0.20
+      concurrency_limit_drop:
+        config_lowered_recent: 0.55
+        batch_size_down: 0.25
+        rps_flat: 0.20
+        rps_high: -0.30
+      batch_tail_effect:
+        batch_token_p95_high: 0.45
+        batch_size_up: 0.20
+        rps_flat: 0.10
+        len_flat: 0.10
+        batch_size_down: -0.35
+        long_share_up: -0.20
+    decision:
+      primary_cause_min_score: 0.50
+      # 低于 0.50 = 证据不足 → primary_cause 写 NULL（表结构允许，就是为这个准备的）
+      tie_break_order: [arrival_surge, input_length_shift, concurrency_limit_drop,
+                        batch_tail_effect]
+    # 打分是**加性规则**，不是拟合出的模型。每个 term 都能指到一行协变量，
+    # 每个协变量都能指到 request_id / batch_id —— 这是 C 红线在归因层的落地。
+
+# ============================================================================
+# §3 混叠实验（PLAN §5 第 3–5 项 + §6 命名 c-burst-* / c-conc-*）
+# ============================================================================
+
+ablation:
+  tolerance_pct: 10          # 来自 conf/slo_v3.yaml::ablation，本文件不重定义
+  align_metric: short.ttft_ms.p95
+  align_scope: fault_phase_full_windows_pooled_over_seeds
+  align_windows: [2, 3, 4]   # onset=45s 落在 w2；90 s run 抠掉 discard 6 s 后的整窗
+  # 池化：3 个 seed × 3 个整窗的 short 请求合并成一个样本集，算一个 p95。
+  # 为什么允许池化：判定对象是"两组的外部可观测是否可比"，不是"某一个 seed 的可比性"。
+  # 逐 seed 的差值仍然逐条列表报（§5），但不参与判定。
+  judge: "|p95_burst − p95_conc| / mean(p95_burst, p95_conc) <= tolerance_pct/100"
+
+  base:                      # 与 S4 的 f-* 完全一致，保证跨阶段可比
+    prompt_mix: short
+    arrival_rate_rps: 2.67
+    policy: fcfs
+    batch_target: 8
+    max_wait_ms: 50
+    duration_s: 90
+    discard_start_s: 6
+    fault_onset_s: 45
+    seed: [101, 102, 103]
+
+  arms:
+    c-burst:
+      var: workload.arrival_rate_rps
+      from: 2.67
+      to: null               # pilot 定档后写进 manifest（见 tuning）
+      mechanism: "到达率阶跃上移并持续到 run 结束（与 f-arrival 同机制，只弱化强度）"
+      concurrency_unchanged: 15
+      why_not_pulse: |
+        "突发"在本项目里指**到达率阶跃上移**，不是有限时长脉冲。两条理由：
+        ①单因子：与 f-arrival 只差强度，跨阶段可比；
+        ②可对齐：90 s run 里若做脉冲，w4 会掺进恢复段（队列回落的窗），
+          池化口径就把"过载态"与"恢复态"混成一个 p95，与 c-conc 的稳态过载不可比，
+          对齐会退化成二维搜索（强度 × 时长）。代价如实写：这不是"真实突发"的形态。
+    c-conc:
+      var: 服务侧并发上限（batcher.max_num_seqs）
+      from: 15
+      to: 8
+      mechanism: "热改组批器上限 15→8；8 == batch_target，退化为锁步串行批"
+      arrival_unchanged: 2.67
+      reuse_of: "与 f-conc 同强度（8 是 set_max_num_seqs ≥ batch_target 约束下的最强档）"
+      caveat: "机制是「并发上限 + 攒批目标同时咬住」，不是「并发减半」（S4 §8 第 4 条）"
+
+  tuning:
+    unit: pilot
+    run_id_prefix: s5-pilot-c
+    rule: |
+      只在 pilot 上调 c-burst 的 `to`。扫描区间 [4.2, 6.0)（4.0 已由 S4 证伪：未越过
+      short 负载容量），选择使 |Δ| 最小的 `to`，写进正式 manifest 后 commit 再跑 3 个 seed。
+      **不许用正式 3 组的数据回头调 `to`** —— 那就是看结果挑点（C 红线）。
+    max_iterations: 3
+    fail_mode: |
+      若扫描到的最优 `to` 仍使 |Δ| > 10%，如实报"没对上"，给出可达的最小 |Δ| 与
+      原因（窗级 p95 在 3 seed 上的散布 + 到达率阶跃对队列的非线性响应），
+      不通过"只挑差得最小的那个 seed"来伪造成对齐。
+
+  unrelated_change:
+    key: policy_config.token_budget
+    at_s: 60                 # 落在 w3 [51,66)，onset=45 在 w2 → 时间顺序上不可能是原因
+    from: 16384              # fcfs 臂未声明 token_budget，服务取引擎安全上限 16384
+    to: 1536
+    applies_to: [c-burst, c-conc]   # 两臂 × 3 seed 都插，共 6 个样本
+    why_noop: |
+      fcfs 臂的 `Batcher._pack()` 在 `if self.policy != "budget"` 就返回，
+      全程不读 token_budget；装箱/老化/单发计数全走不到。因此这一变更
+      **在因果上为零**，不是"我们假设它小"。它对 P95 的影响是可证明的 0，
+      所以放在混叠组里不会污染对齐。
+    guard: "policy != 'budget' 才允许热改 token_budget；budget 臂拒绝（对它是真参数）"
+    test:
+      check: "诊断的 attributed_config_keys 里不得出现 policy_config.token_budget"
+      why: |
+        陷阱是"窗口里出现了 config_changes 行 → 归因到配置"。正确行为是：
+        记录这次变更、说明它在当前策略下不参与决策路径，然后把根因指到别处。
+        这条检查是可失败的（实现写错就会红），不是形式主义。
+
+# ============================================================================
+# §4 评估协议（G5 的"正确率可报"必须有明确分母）
+# ============================================================================
+
+evaluation:
+  attribution:
+    unit: incident_event        # 事件（merged_into 为空的头行），不是 incident 行
+    source_runs: "9 组正式 f-*（s101/102/103）；pilot 与 m-* 一律排除"
+    exclude:
+      - "pilot（探索性，不构成实验数据，同 S4 的 MTTD 口径）"
+      - "m-* / S3 run：没有 ground truth，无法判对错"
+      - "merged_into 非空的 incident 行：同一事件不重复计分"
+    denominators:
+      - name: post_onset_accuracy
+        include: "window_end_ns > onset（真值类明确）"
+        metric: "primary_cause == ground_truth.fault_class 的对应 cause"
+      - name: pre_onset_attribution_rate
+        include: "window_end_ns <= onset（故障尚未发生）"
+        metric: "primary_cause 非空的比例 —— 即「在没事的窗口里编一个根因」的比例"
+        # 单独报，不并入正确率：该段没有真值类可对，混进去会把分母做花。
+    report: "逐事件表（run_id 盲化后的 id、窗口、观测值、ranked 前 2、真值、对错）"
+    blinding: |
+      逐事件表与打分脚本内部一律用 `case-<sha1(run_id)[:8]>` 代替 run_id，
+      避免"看见 f-arrival 就知道答案"。映射表留在 eval/ 下，不进 src/p1/。
+
+  ablation:
+    unit: arm
+    report: "两臂 × 池化 p95 + 逐 seed p95 + |Δ|/mean + 是否过容差"
+    deny: "不许因为没对齐就把 seed 或窗口换一批重算（那是挑数据）"
+
+  no_ground_truth_in_src: |
+    eval/ 之外不许出现 ground truth 字段名（B.12）。S5 新增的自检会 grep 整个
+    src/p1/diag 与 src/p1/agent，发现 root_cause / label / is_holdout 即失败。
+
+# ============================================================================
+# §5 误诊 / 记录不足案例的选择顺序（先定规则，再看结果）
+# ============================================================================
+
+misdiagnosis_case:
+  selection_order:
+    - id: A
+      criteria: "post-onset 事件上 primary_cause != 真值类，且 max_score >= 0.50"
+      meaning: 真实误诊（排错根因）
+    - id: B
+      criteria: "任一事件 primary_cause 为 NULL（证据不足）"
+      meaning: 记录不足（G5 的「或」分支）
+    - id: C
+      criteria: "pre-onset 事件上 primary_cause 非空"
+      meaning: 误报窗里编出根因 —— 比误报本身更糟，必须单独报
+  must_report: "按 A → B → C 的顺序取第一条存在的；若 A 存在必须写 A，不许拿 B 顶替"
+  if_none: |
+    三条都不存在时，如实写"本轮没有误诊也没有记录不足"，并把"19 个事件全部判对"
+    这个结果本身的脆弱性写清楚（系数是规则不是学习，S7 holdout 才是真检验）。
+
+# ============================================================================
+# §6 已知限制（先声明，事后不许改口径）
+# ============================================================================
+
+known_limits:
+  - "error_rate 协变量恒 0（S4 九组零失败）→ 不携带信息，未参与打分；不是遗漏，是无信息。"
+  - "事件级分母只有 19 个（9 组 × 约 2 个事件）；21 个事件里 1 个错了就是 5%，正确率的分辨率就是这么粗。"
+  - "MTTD 分辨率 = 15 s（S4 §8.3）。归因的时间对齐只能到窗，不能到秒。"
+  - "run_id 前缀泄漏类别（f-arrival-*）。评估已盲化，但诊断程序仍可能通过别的路径间接看到 run 级信息（如整份 requests 的分布）——这是残余泄漏，写进报告。"
+  - "打分系数是规则不是学习，来源见 provenance.no_per_event_tuning；无偏检验在 S7 holdout。"
+  - "c-burst 是到达率阶跃而非有限脉冲（见 arms.c-burst.why_not_pulse 的代价）。"

@@ -6,7 +6,7 @@
 > S2 的详细交接单 `docs/handoff/S2-handoff.md` 保留作流程物证（其 §5 的 gather 方案已被证伪，见 S2 报告 §4.1）。
 > **S4 开工看 `docs/handoff/S4-handoff.md`**（S3 交接单 `S3-handoff.md` 同样保留作物证）。
 
-**当前状态**：`S4 完成（G4 通过，tag g4）` ｜ 最近更新 2026-12-10 ｜ **G4 六项判据全部出数**；S5 从 `docs/handoff/S5-handoff.md` 开始
+**当前状态**：`S5 进行中（分支 s5，从 main@ae09fd8 切出）` ｜ 最近更新 2026-12-10 ｜ 交接复验 127/71/G1 10/10 全过；四件事已拍板，`conf/s5.yaml` 与 ADR 0006 预注册完成
 
 ---
 
@@ -153,6 +153,7 @@
 - [x] MTTD / 正常窗口误报统计（`eval/s4_mttd.py`；MTTD 6/21/36 s，误报 ttft 0/18、queue 1/18）
 
 ### S5 归因与混叠
+- [x] 拍板交接单 §5 四件事 → `conf/s5.yaml`（预注册词表/打分/混叠/无关变更/评估）+ `docs/adr/0006`（D-30~D-34）
 - [ ] 协变量归因（到达率、队列长、生效配置值）
 - [ ] 首选根因排序 + `evidence_json` 指到 request_id/batch_id
 - [ ] 混叠组 1（突发流量，并发不变）
@@ -196,7 +197,7 @@
 | 流量增加 | `f-arrival-s{101,102,103}` + `f-arrival-s901` | 4 | |
 | 输入变长 | `f-len-s{101,102,103}` + `f-len-s901` | 4 | |
 | 并发上限降低 | `f-conc-s{101,102,103}` + `f-conc-s901` | 4 | |
-| 混叠对照 | `c-burst-*` / `c-conc-*` | 2+ | 迭代调强度至 P95 匹配 |
+| 混叠对照 | `c-burst-s{101,102,103}` / `c-conc-s{101,102,103}` | 6 | 两臂同 seed；burst 定档后 commit 再跑（ADR 0006 D-33） |
 | 处置验证 | `a-{arrival\|len\|conc}-before/after` | 6 | 每类各一对 |
 | pilot（不占正式 id） | `s3-pilot-*` | 3+ | 只在 pilot 阶段用；正式 12 组不占这些 id |
 
@@ -231,6 +232,21 @@
 `f-len` short → **mixed**（长请求占 50%，沿用 S3 mixed 档比例）、
 `f-conc` 服务侧并发上限 15 → **8**（降一半；代价是 8 == `batch_target`，退化为锁步串行批，报告须如实描述）。
 run_id 仍按本表 `f-{arrival|len|conc}-s{101,102,103}`；pilot 用 `s4-pilot-*`，不占正式 id。
+
+**S5 混叠组的基座（ADR 0006 D-33/D-34，逐 run 预注册）**：
+
+| 键 | c-burst | c-conc | 说明 |
+|---|---|---|---|
+| `workload.prompt_mix` | short | short | 与 S4 的 f-* 同一基座，跨阶段可比 |
+| `workload.arrival_rate_rps` | 2.67 → **X（pilot 定档）** | 2.67（不变） | X 扫描区间 [4.2, 6.0)；4.0 已被 S4 证伪 |
+| `config_changes` | `max_num_seqs` 15→8 @60s 是 c-conc 的；c-burst 只插 `token_budget` | 15→8 @45s + `token_budget` @60s | 无关变更两臂都插（D-34） |
+| `policy` | fcfs | fcfs | `batch_target=8`、`max_wait_ms=50` |
+| `workload.duration_s` / `discard_start_s` | 90 / 6 | 90 / 6 | 与 S4 一致 |
+| `fault_onset_s` | 45 | 45 | 只进 `eval/ground_truth/`（B.12） |
+| seed | 101/102/103 | 101/102/103 | 逐 seed 差单列，判定用池化 |
+
+对齐口径：`short.ttft.p95`，**故障段整窗 w2–w4 × 3 seed 池化**，|Δ|/mean ≤ 10%
+（`conf/s5.yaml::ablation`）。pilot 用 `s5-pilot-c-*`，不占正式 id。
 
 ---
 
@@ -341,6 +357,7 @@ D:\AIOps\
 | 12-10 | S4 | **规则诊断 + 事件合并（链路在真实库上跑通，未占 GPU）**。`src/p1/diag/rules.py`（窗口→判据→incident）+ `writer.incident_row` 契约校验 + `db.insert_incidents`/`clear_incidents` + `scripts/s4_diagnose.py`。口径：窗口 15 s 非重叠、从稳态窗起点起算、**残窗不评也不进误报分母**、窗口归属看 `planned_ns`、`client_overflow` 不进 `error_rate` 分母（B.9）、`detected_at_ns = window_end_ns`（D-28：窗口关闭即评估；不写 `now_ns`，那是 per-VM 钟）。**误报基线 3 组 18 个整窗 → 0 告警**；对照：`m-mixed-fcfs-r3` 4 窗全越线（short 2278/406/2023/2519、服务侧排队 1567/319/1653/1868）合并成 **2 个事件/9 行**，`m-short-budget-r2` 的 256/264 两窗合并成 1 个事件（与拍板时排除它的理由一致）。落库后 **165 个 request_id 全部 join 回 `requests`**（C 红线）；窗口倒挂/检测早于窗末/合并指向异常均为 0。新增 `scripts/s4_verify_diag.py` **29 项接进 `make test`（126 项）**，其中含两条负向测试（伪造 request_id 必须被抓到；`--replace` 要能过自引用外键）。踩坑：`clear_incidents` 被 `merged_into` 自引用外键挡住，必须两步删。**新发现的口径限制**：mixed 档每窗只有 21–29 条 short，已有窗跌破 `min_samples=20` 判"判不了"（`m-mixed-fcfs-r3` 的 w04 n=19）→ `f-len` 的主信号应是服务侧排队而非 short p95（ADR §12） | G4 未过（三类故障未跑） | — | 三组 pilot（`s4-pilot-*`）验证三类能被检出 |
 | 12-10 | S4 | **热改入口 + 4 组 pilot；v2 阈值被 pilot 证伪 → 出 v3**。`batcher.set_max_num_seqs`（两条硬约束：≥1、≥`batch_target`——后者是"永久阻塞且不报错"的命门）、`POST /admin/limit`（默认关闭，只给声明了 `config_changes` 的 run）、`run.py::apply_config_changes`（到点执行、**每条立即落 `config_changes` 表**、记实际生效时刻、失败即抛）。pilot 实测：`f-conc` 热改 15→8 生效（偏 +6.5 ms，标 `degraded_to_serial`）；4 组全部 100% success 零超时。**两个关键发现**：①`short.ttft > 250` 在 **4/4 个 pilot 的故障前窗误报**（266–274 ms）——v2 拿**整段 run** 的 p95 阈值去判 **15 s 窗**的 p95，口径错了（整段 n≈210 时 p95 是第 11 大值，窗内 n≈40 时是第 2 大值，方差差一个量级）；②`f-arrival@4.0` **根本没越过 short 负载容量**，故障段 266–296 与故障前 274 分不开。改出 `conf/slo_v3.yaml`：TTFT 阈值 250→**350**（正常整窗最大 274，+28%）、`f-arrival.to` 4.0→**6.0**（故障段 1760/5780/15549 ms）；`queue_wait>200` 与 SLO 250 **未改**。v3 下复判：**故障前窗 0/8 误报**，三类都在 w2 检出，`onset_to_detect` 均 6.00 s、`detector_lag` 0.00 s。误报率（`eval/s4_mttd.py`）：跨 run 15 窗 0/15、故障前段 8 窗 0/8；`error_rate` 全程未激活（本轮最慢请求仍 < 120 s 超时线）。新增 `eval/s4_mttd.py`（唯一读 ground truth 的地方）。`make test` 126 项、组批器 71 项全过。**代价已写进 ADR §13**：三类 MTTD 无区分度（窗口粒度即分辨率），且这次修正让检测**变难**（最弱故障窗与阈值余量 +69%→+21%），不是变简单 | G4 差正式 9 组 | — | 跑正式 `f-*-s{101,102,103}` 9 组 |
 | 12-10 | S4 | **正式 9 组跑完，G4 六项判据全部出数**。`f-{arrival,len,conc}-s{101,102,103}`：请求数 400/348/390、250/233/236、236/216/253，**9 组全部 100% success、零 rejected/timeout/overflow**；热改执行延迟 +10.3/+7.0/+13.5 ms。检出 **9/9**；MTTD 散点按 seed 拉开成 **6 / 21 / 36 s**（pilot 阶段三类都等于 6 s，是单 seed 的假象），`detector_lag` 恒 0。告警 45 条 → **19 个事件**（26 条 merged_into；`f-len-s102` 出现三段，w0 误报独立成事件，说明合并只认窗口相邻、不会把误报吞进真事件）。证据里 **1,366 个 request_id 全部 join 回 requests**，窗口倒挂/检测早于窗末/合并异常均 0。**误报不是 0**：`service.queue_wait>200` 实测 **1/18**（5.6%，`f-len-s102` 的 w0 = 202.3，在 onset 前 24 s），`short.ttft>350` 0/18 但最大 346.1（**余量仅 +1%**）；跨 run 基线两条都 0/15。`error_rate>1%` **9 组一次没响**（最慢请求仍 < 120 s 超时线）。验收：`make accept` **9/9 全 10/10**、边界校验 **9/9 PASS**（含 f-conc 降上限后）、`make replay` **3/3 OK**、`make test` 126/126、组批器 71/71。**修了一个验收工具缺陷**：`s1_accept.py` 重建序列没带 `phases`，导致 6 组 phased run 的 G1-1 假失败（f-conc 单相位所以过）——差点被当成数据坏了白扔 6 组 run。阶段报告 `docs/reports/S4-stage-report.md` | **G4 通过** | `g4` | 合 main`2c1907f`、打 tag `g4`；S5 交接单已写 |
+| 12-10 | S5 | **接手复验 + 四件事拍板 + 预注册（未写业务代码）**。从 `main`(`ae09fd8`) 切 `s5`。复验：`make test` **127/127**（交接单写 126，多出 1 项是 `ad6cebe` 给 `s4_verify_diag.py` 加的「engine 死规则不在当前版本里」，**交接单数字没同步，不是回归**）、组批器 **71/71**、`make accept RUN_ID=f-arrival-s101` **G1 10/10**。拍板：①混叠两臂**全部新跑**（现有 P95 差 3–6 倍；且 `set_max_num_seqs ≥ batch_target` 把 conc 臂卡死在 8，只能弱化 burst 臂）；②P95 对齐用**故障段整窗 w2–w4 × 3 seed 池化**（整段 p95 会被逐条相同的正常段稀释成假对齐）；③「无关变更」改 `token_budget`——fcfs 的 `_pack()` 首行就 return，**结构上可证明为 no-op**，比 max_num_seqs 15→14「幅度小」更硬；④误诊案例按 A→B→C 优先级从真实数据取，不编。配套：`conf/s5.yaml`（4 项词表 + 12 个 term 的加性打分 + 混叠/无关变更/盲化评估 + known_limits）、`docs/adr/0006`（D-30~D-34）。**两个自检发现**：`batch_token_up` 最初指向了一个没有基线的协变量（已改 `batch_token_p95_ratio`）；`error_rate` 协变量恒 0 只能登记为「无信息」，不许当成「已覆盖」 | G5 未过（链路未建） | — | 协变量抽取（纯读库）：`src/p1/diag/attrib.py` |
 
 
 
