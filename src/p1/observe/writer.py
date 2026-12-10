@@ -407,3 +407,123 @@ def config_change_row(
         None if old_value is None else str(old_value),
         str(new_value), config_version, action_id, note,
     )
+
+
+# ============================================================================
+# diagnoses（S5）：一次诊断 = 一个事件头的候选根因排序 + 证据
+# ============================================================================
+
+# primary_cause 允许为 None：G5 明确要求一个"证据不足，排不出首位"的真实案例，
+# 表结构注释也是为它准备的。任何"为了有答案而降低门槛"的做法都会被下面挡住。
+DIAGNOSIS_ALLOWED_CAUSES: tuple[str, ...] = (
+    "arrival_surge", "input_length_shift", "concurrency_limit_drop", "batch_tail_effect")
+
+
+@dataclass
+class DiagnosisRow:
+    """一条诊断。字段与 `diagnoses` 表一一对应（顺序由 DIAGNOSIS_COLUMNS 定）。
+
+    与 `IncidentRow` 的分工：incidents 只存"外部可观测"（哪个窗、哪条规则、多少），
+    diagnoses 存"对它的再解释"（候选根因、分数、证据）。**两张表都不许存真值**
+    ——真值只在 `eval/ground_truth/`（B.12）。
+    """
+
+    diagnosis_id: str
+    incident_id: str
+    created_at_ns: int
+    engine_version: str
+    primary_cause: str | None
+    confidence: float | None
+    ranked_json: str
+    evidence_json: str
+    notes: str | None = None
+
+    def params(self) -> tuple[Any, ...]:
+        # 列顺序必须与 db.DIAGNOSIS_COLUMNS 一致；这里显式列出，改一处就要改两处——
+        # 靠 tuple 顺序隐式对齐在 S5 已经踩过一次（keys 与列名不同名）。
+        return (self.diagnosis_id, self.incident_id, self.created_at_ns,
+                self.engine_version, self.primary_cause, self.confidence,
+                self.ranked_json, self.evidence_json, self.notes)
+
+
+def diagnosis_row(
+    *,
+    diagnosis_id: str,
+    incident_id: str,
+    created_at_ns: int,
+    engine_version: str,
+    primary_cause: str | None,
+    confidence: float | None,
+    ranked: Sequence[dict[str, Any]],
+    evidence: dict[str, Any],
+    notes: str | None = None,
+    causes: Sequence[str] = DIAGNOSIS_ALLOWED_CAUSES,
+) -> DiagnosisRow:
+    """拼一行诊断，并在写库前挡掉四类"看起来有结论、其实追不回"的行。
+
+    为什么这层校验不是 schema 的重复：schema 只能表达"类型对不对"，
+    表达不了"这个结论自不自洽"——比如 primary_cause 是第一名的 cause、
+    confidence 与第一名分数一致、证据里真的有一个能 join 的 request_id。
+    这些是 C 红线（追不回 request_id 的数字等于作废）在归因层的执行点。
+    """
+    if not diagnosis_id or not incident_id or not engine_version:
+        raise ValueError("diagnosis_id / incident_id / engine_version 都必须非空")
+    if created_at_ns <= 0:
+        raise ValueError(f"{diagnosis_id}: created_at_ns 必须是正的单调钟纳秒")
+
+    ranked_list = list(ranked)
+    if not ranked_list:
+        raise ValueError(f"{diagnosis_id}: ranked 不能为空——没有候选就不叫排序")
+    scores: list[float] = []
+    for item in ranked_list:
+        cause = item.get("cause")
+        score = item.get("score")
+        if cause not in causes:
+            raise ValueError(f"{diagnosis_id}: 候选根因 {cause!r} 不在词表里（不许临时发明）")
+        if not isinstance(score, (int, float)) or not (0.0 <= float(score) <= 1.0):
+            raise ValueError(f"{diagnosis_id}: {cause} 的 score={score!r} 不在 [0,1]")
+        scores.append(float(score))
+    if scores != sorted(scores, reverse=True):
+        # 表注释承诺"按 score 降序"，写反了会让所有下游排序静默出错
+        raise ValueError(f"{diagnosis_id}: ranked 未按 score 降序：{scores}")
+
+    top = ranked_list[0]
+    if primary_cause is None:
+        if confidence is not None:
+            raise ValueError(f"{diagnosis_id}: primary_cause 为空时必须把 confidence 也留空")
+    else:
+        if primary_cause not in causes:
+            raise ValueError(f"{diagnosis_id}: primary_cause {primary_cause!r} 不在词表里")
+        if primary_cause != top.get("cause"):
+            raise ValueError(
+                f"{diagnosis_id}: primary_cause={primary_cause!r} 与 ranked 第一名 "
+                f"{top.get('cause')!r} 不一致——结论与排序打架")
+        if confidence is None:
+            raise ValueError(f"{diagnosis_id}: 有 primary_cause 就必须给 confidence")
+        if not (0.0 <= float(confidence) <= 1.0):
+            raise ValueError(f"{diagnosis_id}: confidence={confidence!r} 不在 [0,1]")
+
+    pointers = evidence.get("pointers") or {}
+    req_ids = [x for x in pointers.get("request_ids") or [] if str(x).strip()]
+    batch_ids = [x for x in pointers.get("batch_ids") or [] if str(x).strip()]
+    if not req_ids:
+        # C 红线：一条指不到任何请求的诊断，等于"有这个结论，但不知道是谁贡献的"
+        raise ValueError(f"{diagnosis_id}: evidence.pointers.request_ids 为空——"
+                         "诊断必须能指到请求（C 红线）")
+    if primary_cause == "batch_tail_effect" and not batch_ids:
+        # 关于"批"的结论必须能指到批，否则它就是一个追不回的数字
+        raise ValueError(f"{diagnosis_id}: 判成 batch_tail_effect 却没有 batch_id")
+    if "covariates" not in evidence:
+        raise ValueError(f"{diagnosis_id}: evidence 缺 covariates——判定过程不可复核")
+
+    return DiagnosisRow(
+        diagnosis_id=diagnosis_id,
+        incident_id=incident_id,
+        created_at_ns=int(created_at_ns),
+        engine_version=engine_version,
+        primary_cause=primary_cause,
+        confidence=None if confidence is None else round(float(confidence), 6),
+        ranked_json=json.dumps(ranked_list, ensure_ascii=False, sort_keys=True),
+        evidence_json=json.dumps(evidence, ensure_ascii=False, sort_keys=True),
+        notes=notes,
+    )

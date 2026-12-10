@@ -446,6 +446,19 @@ class ObsDB:
             c.executemany(DIAGNOSIS_INSERT_SQL, rows)
         return len(rows)
 
+    def clear_diagnoses(self, run_id: str) -> int:
+        """删掉某 run 的所有诊断，供"归因规则改版后重跑"用。
+
+        与 `clear_incidents` 同一性质：诊断是对已有数据的再解释，不是发生过的事情本身。
+        diagnoses → incidents 是 ON DELETE RESTRICT，所以**清告警之前必须先清诊断**，
+        否则 `clear_incidents` 会被外键挡住（S4 踩过自引用那一次，这里是第二处）。
+        """
+        with self.tx() as c:
+            return c.execute(
+                "DELETE FROM diagnoses WHERE incident_id IN "
+                "(SELECT incident_id FROM incidents WHERE run_id = ?)",
+                (run_id,)).rowcount
+
     def insert_config_changes(self, rows: Iterable[Sequence[Any]]) -> int:
         rows = list(rows)
         if not rows:
