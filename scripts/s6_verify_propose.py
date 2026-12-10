@@ -196,8 +196,8 @@ def main() -> int:
             # 201 = 到达→首字（含 1 ms 入队），不是 200：合成数据里 pst 比 arrived 晚 21 ms
             check("基线取自同 run w0 的 short p95（201 ms，n=40）",
                   p["baseline_p95_ms"] == 201.0, f"基线 {p['baseline_p95_ms']}")
-            check("目标版本标签可 join 回 config_changes 的 config_version 口径",
-                  p["target_config_version"] == "v-syn-act-max_num_seqs-15",
+            check("目标版本标签只标识配置状态（不绑 run，因为批准在执行之前）",
+                  p["target_config_version"] == "v-max_num_seqs-15",
                   p["target_config_version"])
             check("观察窗 = 处置段长度（w3+w4 = 30 s）", p["observe_window_s"] == 30.0)
             check("证据指回 diagnosis 与 request_id",
