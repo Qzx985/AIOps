@@ -172,8 +172,10 @@ def build_proposal(store: Any, ins: instruct.Instruction,
             if gain_pct is not None else
             f"当前 {current:.0f} ms，基线不可得：收益待定"),
         "rollback": (
-            f"/admin/limit 反向改回 {key}={old_val}；撤销后按 w5–w6 复核 "
-            f"p95 与处置前相差 ≤ 25%，且不再新发告警（conf/s6.yaml::judgement.undo）"),
+            (f"/admin/isolate 置 on=false 并回单队列" if key == "isolate_long"
+             else f"/admin/limit 反向改回 {key}={old_val}")
+            + "；撤销后按 w5–w6 复核 p95 与处置前相差 ≤ 25%"
+            + "（conf/s6.yaml::judgement.undo）"),
         "params": {
             "action_type": ins.action_type,
             "config_key": key,
