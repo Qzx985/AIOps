@@ -321,11 +321,16 @@ class BarrierBatcher:
         """
         q = self.admit_q if q is None else q
         pending = self._pending if pending is None else pending
+        # 长侧还要额外限**批大小**：只在飞数受限时，一个长批仍可能一次抓走 8 个槽
+        # （a-len-p3 就是这样：长批占 8/15 槽近 2 s，短请求排队从 445 飙到 1919）。
+        room = None
+        if long_side and self.isolate_long_on:
+            room = max(1, self.long_max_num_seqs - self._inflight_long)
         if self.batch_target <= 1:
-            return await self._collect_free_slot(q, pending)
+            return await self._collect_free_slot(q, pending, room=room)
 
         # S3 攒批：先收候选 → 装箱 → 等"本批条数"个空槽 → 提交
-        target = self.batch_target
+        target = self.batch_target if room is None else max(1, min(self.batch_target, room))
         cands = await self._gather_candidates(target, q, pending)
         chosen, left, info = self._pack(cands, target)
         # 退回队列的保持原顺序，下次仍按 FIFO 先试
@@ -341,7 +346,8 @@ class BarrierBatcher:
         return chosen
 
     async def _collect_free_slot(self, q: asyncio.Queue | None = None,
-                                pending: deque | None = None) -> list[Any]:
+                                pending: deque | None = None,
+                                room: int | None = None) -> list[Any]:
         """S2 原路径：有空槽就发，批大小 = 那一刻的空槽数。batch_target=1 时走这里。"""
         q = self.admit_q if q is None else q
         pending = self._pending if pending is None else pending
@@ -349,6 +355,8 @@ class BarrierBatcher:
             self._slot_free.clear()
             await self._slot_free.wait()
         limit = self.free_slots()
+        if room is not None:
+            limit = min(limit, room)
 
         cands = await self._gather_candidates(limit, q, pending)
         chosen, left, info = self._pack(cands, limit)
