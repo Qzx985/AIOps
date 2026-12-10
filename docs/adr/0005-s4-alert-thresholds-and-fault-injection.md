@@ -197,3 +197,42 @@ B.12 把"根因 / 注入时刻 / 类别"锁在 `eval/ground_truth/`，而 `make 
 `fault_onset_ns` 的绝对时刻依赖 `runs.load_t0_ns`，跑起来才知道，
 所以 ground truth 只存相对量 `fault_onset_s` + 换算规则 `fault_onset_ref`，
 由 `eval/` 现算。
+
+## 11. D-28 `detected_at_ns = window_end_ns`（窗口关闭即评估）
+
+schema 的 `CHECK (detected_at_ns >= window_end_ns)` 要求检测时刻不早于窗口结束。
+本实现直接把它落成**等于**窗口结束，理由与代价：
+
+- 这是项目的真实检测形态：每 15 s 窗口关闭后跑一次批量评估，不是流式。
+- **不能写 `now_ns()`**：`perf_counter_ns()` 是 per-VM 单调钟，WSL 重启归零（陷阱 3）。
+  拿"评估那一刻"当 detected_at，会得到一个与 run 时刻不可比的大数——比等于窗末更假。
+- 代价：`detector_lag` 在这一层恒为 0，这个数没有信息量。
+  ADR §6 已说明它衡量实现而非系统；真正有意义的 `onset_to_detect` 由 `eval/` join
+  ground truth 现算，不受影响。
+- 若将来改成流式检测，本字段要跟着改成真实时刻，并且**必须重新校准 MTTD 口径**——
+  否则跨阶段的 `detector_lag` 不可比。
+
+同一节记三条实现口径，都是"跑数据前就该定、现在被写成断言"的：
+
+1. **残窗不评、也不进误报分母**。90 s run 扣 discard 后通常剩 5 整窗 + 1 个 9–10 s 残窗。
+   残窗里到底有没有故障，代码同样不知道；排除依据是 `conf/slo_v2.yaml::detection` 的
+   15 s / non_overlapping，跑数据前就写好了。
+   **这不改变基线结论**：误报基线三组的残窗值分别是 205（n=19，判不了）、246、250，
+   都在阈值内或恰等于阈值，评不评都是 0 告警。报告要把这句写出来，否则"排除了残窗"
+   看起来像在挑数据。
+2. **窗口归属看 `planned_ns`**，不看 `arrived_ns`（PLAN §7 v2 同一条理由：窗口是负载的属性）。
+   没有 `planned_ns` 的行不入窗。
+3. **`client_overflow` 不进 `error_rate` 分母**（B.9）。它是负载器自己的在飞上限丢了请求，
+   请求根本没发出去；算进分母等于把"测量工具撑不住"记成"服务不行"。
+
+## 12. 已知口径限制：混合负载下 short 类样本数会掉到判不了
+
+`min_samples_per_window=20` 对纯 short 负载（每窗 36–55 条）绰绰有余，
+但 **mixed 档每窗只有 21–29 条 short**（长请求占一半），已经有窗跌破 20 被判"判不了"
+（实测 `m-mixed-fcfs-r3-s101` 的 w04：short n=19）。
+
+这不影响 S4 三类故障的检测能力，但要说清主次：
+`f-len` 的故障段把 short 变 mixed 之后，short 类的每窗样本会掉到 20 附近，
+`short_ttft_p95_breach` 可能间歇性"判不了"；**此时主信号是 `service_queue_wait_p95_high`**——
+它不分长短类（每窗 34–58 条），正是 S3 报告 §11 建议"优先用服务侧 queue_wait"的原因。
+报告里不许把"该窗判不了"写成"该窗正常"。

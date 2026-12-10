@@ -225,8 +225,43 @@ def _insert_sql(table: str, columns: Sequence[str]) -> str:
     return f"INSERT INTO {table} ({cols}) VALUES ({marks})"
 
 
+# incidents 的列顺序（S4）。与 schema.sql 的表定义同序，读的人不用来回对。
+# 注意 evidence_json 在最后：它是唯一一个"结构自由"的列，放前面会让 diff 很难读。
+INCIDENT_COLUMNS: tuple[str, ...] = (
+    "incident_id",
+    "run_id",
+    "window_start_ns",
+    "window_end_ns",
+    "detected_at_ns",
+    "rule_name",
+    "metric",
+    "comparator",
+    "threshold",
+    "observed_value",
+    "severity",
+    "event_key",
+    "merged_into",
+    "evidence_json",
+)
+
+# diagnoses 的列顺序（S4 本期只建表与写入接口，不产诊断结论；S5 才填内容）
+DIAGNOSIS_COLUMNS: tuple[str, ...] = (
+    "diagnosis_id",
+    "incident_id",
+    "created_at_ns",
+    "engine_version",
+    "primary_cause",
+    "confidence",
+    "ranked_json",
+    "evidence_json",
+    "notes",
+)
+
+
 REQUEST_INSERT_SQL = _insert_sql("requests", REQUEST_COLUMNS)
 BATCH_INSERT_SQL = _insert_sql("batches", BATCH_COLUMNS)
+INCIDENT_INSERT_SQL = _insert_sql("incidents", INCIDENT_COLUMNS)
+DIAGNOSIS_INSERT_SQL = _insert_sql("diagnoses", DIAGNOSIS_COLUMNS)
 
 
 # ============================================================================
@@ -342,6 +377,58 @@ class ObsDB:
             return 0
         with self.tx() as c:
             c.executemany(REQUEST_INSERT_SQL, rows)
+        return len(rows)
+
+    # ---------------------------------------------------------------- incidents / diagnoses
+    def insert_incidents(self, rows: Iterable[Sequence[Any]]) -> int:
+        """写入告警。整批事务，任何一行坏了整批回滚。
+
+        `merged_into` 有外键指向 incidents 自己，所以**首条必须排在引用它的行之前**；
+        `diag.rules.merge_events` 的输出已经按 (event_key, window_start) 排序，
+        首条天然在前。这里仍显式挡一次：顺序错了会得到一条难以理解的
+        FOREIGN KEY constraint failed，而不是"你排错序了"。
+        """
+        rows = list(rows)
+        if not rows:
+            return 0
+        seen: set[str] = set()
+        for r in rows:
+            iid, merged = r[0], r[12]
+            if merged is not None and merged not in seen:
+                raise ValueError(
+                    f"{iid}: merged_into={merged} 尚未写入——"
+                    f"incidents 的行必须按事件首条在前的顺序排")
+            seen.add(iid)
+        with self.tx() as c:
+            c.executemany(INCIDENT_INSERT_SQL, rows)
+        return len(rows)
+
+    def clear_incidents(self, run_id: str) -> int:
+        """删掉某 run 的告警，供"规则改版后重跑诊断"用。
+
+        为什么允许删除 incidents 而不是像 actions 那样只能追加：
+        incidents 是**对已有数据的再解释**，不是发生过的事情本身。
+        重跑诊断 = 用新规则重读同一份请求记录，删掉旧解释是对的。
+        actions 那种账本才必须只追加（B.15）。
+
+        **必须两步删**：`merged_into` 是自引用外键且 ON DELETE RESTRICT，
+        直接 `DELETE ... WHERE run_id=?` 会撞 FOREIGN KEY（先删事件头时，
+        指向它的被合并行还在）。所以先删被合并的行，再删事件头。
+        """
+        with self.tx() as c:
+            n_merged = c.execute(
+                "DELETE FROM incidents WHERE run_id = ? AND merged_into IS NOT NULL",
+                (run_id,)).rowcount
+            n_head = c.execute(
+                "DELETE FROM incidents WHERE run_id = ?", (run_id,)).rowcount
+            return n_merged + n_head
+
+    def insert_diagnoses(self, rows: Iterable[Sequence[Any]]) -> int:
+        rows = list(rows)
+        if not rows:
+            return 0
+        with self.tx() as c:
+            c.executemany(DIAGNOSIS_INSERT_SQL, rows)
         return len(rows)
 
     # ---------------------------------------------------------------- 读回原始行

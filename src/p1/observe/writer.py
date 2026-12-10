@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
-from p1.observe.db import REPO_ROOT, REQUEST_COLUMNS, RunSpec
+from p1.observe.db import INCIDENT_COLUMNS, REPO_ROOT, REQUEST_COLUMNS, RunSpec
 
 NS = ("arrived_ns", "enqueued_ns", "processing_start_ns", "first_token_ns", "finish_ns")
 
@@ -268,3 +268,98 @@ def rows_from_pairs(pairs: Iterable[RequestRow]) -> list[tuple[Any, ...]]:
 def check_row_order() -> Sequence[str]:
     """给验收脚本用：确保 REQUEST_COLUMNS 与 RequestRow 字段一致。"""
     return REQUEST_COLUMNS
+
+
+# ============================================================================
+# 告警行（S4）
+# ============================================================================
+
+COMPARATORS = ("<", "<=", ">", ">=")
+SEVERITIES = ("info", "warn", "critical")
+
+
+@dataclass(frozen=True)
+class IncidentRow:
+    """一条告警。字段与 `incidents` 表一一对应（顺序由 INCIDENT_COLUMNS 定）。
+
+    **不含根因**（PLAN §7 / B.12）：这张表只存外部可观测信息——
+    哪个窗口、哪条规则、测得多少、哪些请求受影响。
+    "为什么会这样"是 `diagnoses` 与 `eval/ground_truth/` 的事，不是这张表的事。
+    """
+    incident_id: str
+    run_id: str
+    window_start_ns: int
+    window_end_ns: int
+    detected_at_ns: int
+    rule_name: str
+    metric: str
+    comparator: str
+    threshold: float
+    observed_value: float
+    severity: str
+    evidence_json: str
+    event_key: str | None = None
+    merged_into: str | None = None
+
+    def params(self) -> tuple[Any, ...]:
+        return tuple(getattr(self, c) for c in INCIDENT_COLUMNS)
+
+
+def incident_row(
+    *,
+    incident_id: str,
+    run_id: str,
+    window_start_ns: int,
+    window_end_ns: int,
+    detected_at_ns: int,
+    rule_name: str,
+    metric: str,
+    comparator: str,
+    threshold: float,
+    observed_value: float,
+    severity: str,
+    evidence: dict[str, Any],
+    event_key: str | None = None,
+    merged_into: str | None = None,
+) -> IncidentRow:
+    """拼一行告警，并在写库前把四类错误挡掉。
+
+    这里的校验与 schema 的 CHECK 是**两层**，不是重复：schema 挡的是"库里有坏数据"，
+    这里挡的是"坏数据根本没机会进库，且错误信息说清是哪一条、为什么"。
+    S4 之后 `incidents` 会被 eval 大量读，进去一条自相矛盾的行，后面所有统计都脏。
+    """
+    if not incident_id or not run_id:
+        raise ValueError("incident_id 与 run_id 都必须非空")
+    if comparator not in COMPARATORS:
+        raise ValueError(f"{incident_id}: 非法比较符 {comparator!r}")
+    if severity not in SEVERITIES:
+        raise ValueError(f"{incident_id}: 非法 severity {severity!r}")
+    if window_end_ns < window_start_ns:
+        raise ValueError(f"{incident_id}: 窗口结束早于开始（{window_end_ns} < {window_start_ns}）")
+    if detected_at_ns < window_end_ns:
+        # 早于窗口结束就"检测到"了，说明检测器读了未来数据
+        raise ValueError(
+            f"{incident_id}: detected_at_ns 早于窗口结束（{detected_at_ns} < {window_end_ns}）")
+
+    ids = evidence.get("affected_request_ids")
+    if not ids:
+        # C 红线：报告里出现追不回 request_id 的数字就等于作废。
+        # 一条指不到任何请求的告警，只能说明"有这个数，但不知道是谁贡献的"。
+        raise ValueError(
+            f"{incident_id}: evidence 缺 affected_request_ids——告警必须能指到请求（C 红线）")
+    if evidence.get("truncated") and len(ids) >= 200:
+        # 截断必须自洽：说截断了就说明确实还有更多
+        if int(evidence.get("n_affected", 0)) <= len(ids):
+            raise ValueError(
+                f"{incident_id}: 标了 truncated 但 n_affected={evidence.get('n_affected')} "
+                f"不大于列出的 {len(ids)} 条，自相矛盾")
+
+    return IncidentRow(
+        incident_id=incident_id, run_id=run_id,
+        window_start_ns=int(window_start_ns), window_end_ns=int(window_end_ns),
+        detected_at_ns=int(detected_at_ns), rule_name=rule_name, metric=metric,
+        comparator=comparator, threshold=float(threshold),
+        observed_value=float(observed_value), severity=severity,
+        evidence_json=json.dumps(evidence, ensure_ascii=False, sort_keys=True),
+        event_key=event_key, merged_into=merged_into,
+    )

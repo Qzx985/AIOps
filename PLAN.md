@@ -148,8 +148,8 @@
 - [x] 拍板交接单 §5 四件事 → `conf/slo_v2.yaml`（预注册阈值/窗口/注入/基线）+ `docs/adr/0005`
 - [x] `scripts/inject_fault.py` 三类故障（先做 `--dry-run` 重建；`s4_verify_inject.py` 25 项自检）
 - [ ] 正常 + 三类 × 3 seed 跑完
-- [ ] 阈值规则诊断（`src/p1/diag/rules.py`）
-- [ ] 告警按事件合并表
+- [x] 阈值规则诊断（`src/p1/diag/rules.py`，读 `conf/slo_v2.yaml`；`s4_verify_diag.py` 29 项）
+- [x] 告警按事件合并表（`event_key` + `merged_into`；证据里每个 request_id 可 join 回 requests）
 - [ ] MTTD / 正常窗口误报统计
 
 ### S5 归因与混叠
@@ -336,6 +336,7 @@ D:\AIOps\
 | 12-09 | S3 | **GPU 时间线对齐（交付物 5 的后半）**。服务路径采不到：`--cuda-trace-scope=system-wide` 在 WSL 非 root/paranoid=2 下直接 Fail；默认 `process-tree` 跟不进 vLLM spawn 出来的 EngineCore（报告里 53 条 RUNTIME、0 条 KERNEL）；`VLLM_ENABLE_V1_MULTIPROCESSING=0` 对 AsyncLLM 不生效；nsys 2026.1.3 无 `--attach-pid`。改用**离线单进程 + NVTX 区间**（`scripts/s3_gpu_step_align.py`）：6 批 × 3 条，每批窗口 99.2% 被 GPU kernel 覆盖、kernel 起跑滞后 1.1–1.4 ms、收尾滞后 0.8–1.2 ms、1–5 批引擎 step 与 GPU 窗口差 ≤1.0 ms（batch0 含首次 KV 分配，差 22.6 ms）。链条：服务 ledger==引擎 step（S2 的 1,203 批）+ 引擎 step==GPU 一次连续 prefill（本次），两段拼起来才叫"批次记录与 GPU 时间线对齐" | **G3 通过** | `g3` | S3 阶段报告 |
 | 12-10 | S4 | **交接复验 + 四件事拍板（未写业务代码）**。复验：`make test` 72/72、组批器 63/63、`make accept RUN_ID=m-mixed-fcfs-r3-s101` G1 10/10（n=266，client_lag p99 0.019 ms）。从 `main`(`d7b02b3`) 切 `s4`。只读翻库拿到四条改判据的事实：①引擎侧 `queue_wait` p95 在 14 个 run 上恒 **1.0–1.5 ms**（含 3.4 rps 过载档）→ v1 那条 50 ms 规则确认是死规则；②交接单的 4 个"正常"候选里 `m-short-budget-r2` 在非重叠 15 s 窗有 **2/6 越线**（整段 228 掩盖了尾部），`m-short-*-r1` 整段 258–263 本就越线 → 真正常只有 3 组；③W=10/15/20/30 在干净 run 上误报**都是 0**，而 30 s 窗在 90 s run 只余 2–4 个 → 缩短窗口零代价；④schema 的 `detected_at - window_end` 只量检测器延迟，真实 MTTD 需要 `fault_onset`。拍板：v2 重写三条（engine 退役→服务侧 `queue_wait>200`）、三类**中途切换**（45 s 切换、共用 short@2.67 基座）、窗口 **15 s 非重叠**、误报基线 **3 组 18 窗**。另记一条已知风险：250 ms 阈值在基线上余量仅 **0–4 ms**（次高 246、最高恰 250 压线），误报预计真实发生，不因此改阈值 | G4 未过（链路未建） | — | `scripts/inject_fault.py`（先 `--dry-run` 验可重放） |
 | 12-10 | S4 | **注入计划生成器（只做重建，未跑 GPU）**。`scripts/inject_fault.py`：三类故障按 `conf/slo_v2.yaml::injection` 生成 manifest，**故障不写成"故障"**——manifest 只声明 `workload.phases`（换载）与 `config_changes`（改并发上限），"这次变更属于哪类故障"只写 `eval/ground_truth/`（D-27，B.12 的可执行版）。三类 dry-run：`f-arrival` 300 条/指纹 `1ffa8650`、`f-len` 250 条/`71b9715b`、`f-conc` 236 条/`8aba4169`，**两次重建均一致**。三条硬性质：①onset 前 116 条与纯正常 run 前缀**逐条相同**（三类共用同一段正常对照，故障段差异可唯一归因）；②`f-conc` 整段序列与纯正常 run 相同（单因子：只改配置不改负载）；③manifest 序列化后不含故障类别，且带负向测试（故意塞泄漏必须被抓到）。`loadgen` 加相位支持后**单相位指纹逐位不变**（`adfe0961…`），`make replay m-mixed-fcfs-r3-s101` 仍 `887bd52…` REPLAY OK。新增 `scripts/s4_verify_inject.py` **25 项接进 `make test`（97 项）**。踩坑：manifest 的 notes 起初写了"f-conc 类"，等于把类别交给 `run.py` 读——已修并被新断言挡住；循环变量 `$f` 又被 Git Bash→wsl 中间层吃掉（陷阱 10 第三次） | G4 未过（链路未建） | — | `src/p1/diag/rules.py`（先用库里已有 run 跑通，不占 GPU） |
+| 12-10 | S4 | **规则诊断 + 事件合并（链路在真实库上跑通，未占 GPU）**。`src/p1/diag/rules.py`（窗口→判据→incident）+ `writer.incident_row` 契约校验 + `db.insert_incidents`/`clear_incidents` + `scripts/s4_diagnose.py`。口径：窗口 15 s 非重叠、从稳态窗起点起算、**残窗不评也不进误报分母**、窗口归属看 `planned_ns`、`client_overflow` 不进 `error_rate` 分母（B.9）、`detected_at_ns = window_end_ns`（D-28：窗口关闭即评估；不写 `now_ns`，那是 per-VM 钟）。**误报基线 3 组 18 个整窗 → 0 告警**；对照：`m-mixed-fcfs-r3` 4 窗全越线（short 2278/406/2023/2519、服务侧排队 1567/319/1653/1868）合并成 **2 个事件/9 行**，`m-short-budget-r2` 的 256/264 两窗合并成 1 个事件（与拍板时排除它的理由一致）。落库后 **165 个 request_id 全部 join 回 `requests`**（C 红线）；窗口倒挂/检测早于窗末/合并指向异常均为 0。新增 `scripts/s4_verify_diag.py` **29 项接进 `make test`（126 项）**，其中含两条负向测试（伪造 request_id 必须被抓到；`--replace` 要能过自引用外键）。踩坑：`clear_incidents` 被 `merged_into` 自引用外键挡住，必须两步删。**新发现的口径限制**：mixed 档每窗只有 21–29 条 short，已有窗跌破 `min_samples=20` 判"判不了"（`m-mixed-fcfs-r3` 的 w04 n=19）→ `f-len` 的主信号应是服务侧排队而非 short p95（ADR §12） | G4 未过（三类故障未跑） | — | 三组 pilot（`s4-pilot-*`）验证三类能被检出 |
 
 
 
