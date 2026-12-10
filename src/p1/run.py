@@ -966,6 +966,34 @@ async def apply_action_plan(man: Manifest, base_url: str, store: obsdb.ObsDB,
     return out
 
 
+def _ensure_incidents(man: Manifest, store: obsdb.ObsDB) -> None:
+    """闭合观察窗之前，先把本 run 的诊断落库（**只对处置组**）。
+
+    为什么必须在 observe 之前：v2 的两条事件判据读的是 `incidents`，
+    而 `execute.observe` 一旦写成 `observed` 行就不能再写第二遍（只追加、终态）。
+    a-len-p5 就是这样丢了两行账本——跑完先 observe、后补诊断，结果两行都是
+    `not_measured`，只能靠 `s6_rejudge` 只读复判把结论补出来。
+
+    为什么只对处置组：S4 的设计是"诊断默认不写库，因为它是对已有数据的再解释，
+    跑错了不该污染观测库"。普通 run 保持那个语义；处置组没有诊断就判不了，
+    所以在这里补，并打印出来（不是静默动作）。
+    """
+    from p1.diag import rules as dg  # noqa: PLC0415
+
+    n = store.conn.execute(
+        "SELECT COUNT(*) FROM incidents WHERE run_id=?", (man.run_id,)).fetchone()[0]
+    if n:
+        print(f"[diagnose] 已有 {n} 条告警，跳过", flush=True)
+        return
+    rules, det = dg.load_rules()
+    _reports, incidents = dg.evaluate_run(store, man.run_id, rules, det)
+    written = store.insert_incidents([i.params() for i in incidents]) if incidents else 0
+    chk = dg.verify_evidence_joinable(store.conn, man.run_id)
+    print(f"[diagnose] 处置组在闭合观察窗前先诊断：{written} 条告警；"
+          f"evidence 里 {chk['request_ids']} 个 request_id，join 不到 {chk['missing']} 个"
+          f"{' ✓' if chk['missing'] == 0 else ' ✗ ' + str(chk['examples'])}", flush=True)
+
+
 def close_action_windows(man: Manifest, store: obsdb.ObsDB,
                          actions: list[dict[str, Any]]) -> None:
     """run 结束后闭合账本上的观察窗（S6）。
@@ -1191,6 +1219,12 @@ def run_once(man: Manifest, *, db_path: Path, skip_guard: bool = False,
         n = store.insert_requests(rows)
         # S6：请求已落库，此时才闭合账本上的观察窗（原因见 close_action_windows）
         if man.action_plan:
+            # v2 的事件判据（处置段越线窗==0 / 撤销段越线窗>=1）读的是 incidents，
+            # 而 incidents 要等诊断跑完才有。若不在这里补，**每个新 run 的 observed 行
+            # 都会落成 not_measured**——a-len-p5 就是这样白丢了两行账本。
+            # 只在带 action_plan 的处置组里自动诊断：普通 run 仍按 S4 的设计「默认不写库」，
+            # 因为诊断是"对已有数据的再解释"，跑错了会污染观测库。
+            _ensure_incidents(man, store)
             close_action_windows(man, store, actions)
         print(f"[db] 写入 {n} 行（含 {len(warm)} 条 warmup）+ {nb} 个批次", flush=True)
         store.finish_run(man.run_id)

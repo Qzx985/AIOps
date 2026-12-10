@@ -1,0 +1,78 @@
+# a-len-p6-s102.yaml — S6 处置组（seed=102）
+#
+# 本文件由 scripts/s6_make_manifests.py 生成，参数来自 conf/s6.yaml::timeline/actions。
+# 只声明"第 21 s 换脸、第 51 s 执行某个已批准动作、第 81 s 撤销"，
+# 不写这次变更属于哪类故障 —— 那层信息在 eval/ground_truth/（AGENT.md B.12）。
+# 预注册：必须在跑之前 commit（make run 拒脏 conf）。
+# 一个 run_id 只跑一次，改任何参数 = 新 run_id（AGENT.md B.5）。
+
+run_id: a-len-p6-s102
+policy: fcfs
+seed: 102
+workload:
+  prompt_mix: short
+  arrival_rate_rps: 2.67
+  duration_s: 111
+  max_tokens: 64
+  max_in_flight: 512
+  long_ratio: 0.5
+  discard_start_s: 6
+  phases:
+  - start_s: 0
+    arrival_rate_rps: 2.67
+    prompt_mix: short
+  - start_s: 21
+    arrival_rate_rps: 2.67
+    prompt_mix: mixed
+policy_config:
+  max_wait_ms: 50
+  batch_target: 8
+service_config: conf/service/pinned-kv.yaml
+model_revision: b968826d9c46dd6066d109eabc6255188de91218
+engine: vllm 0.34.0
+action_plan:
+- at_s: 51
+  action_id: 'a-len-p6-s102|apply'
+- at_s: 81
+  action_id: 'a-len-p6-s102|undo'
+  undo_of: 'a-len-p6-s102|apply'
+judgement_spec_version: 2
+notes: 'S6 处置组，seed=102。
+
+  基座：short@2.67 rps / fcfs / batch_target=8 / max_wait=50 / 并发上限 15。
+  第 21 s 起输入从纯短切成长短混合；第 51 s 起长请求转独立队列；第 81 s 起并回单队列。
+  变更与动作的中性调度见 phases / config_changes / action_plan；
+  变更性质不在本文件里记录（AGENT.md B.12）。
+
+  时段：duration 111s，稳态窗扣掉 discard 6s 后 7 个整窗；
+  w0 基线 ｜ w1-w2 故障 ｜ w3-w4 处置 ｜ w5-w6 撤销（conf/s6.yaml::timeline）。
+
+  action_plan 里只写 action_id，改什么只能从账本读；
+  开跑前必须两个 action 都已在账本里 approved（ADR 0007 D-38）。
+
+  ===== 跑前预注册：这一组不是"再验一次修复"，是**量噪声** =====
+
+  与 a-len-p5-s101 的唯一差别是 seed（101→102）。负载、动作参数、代码全同。
+
+  为什么要它：p5 的短排队是 1958，p3 是 1918，差 2%。但处置段相邻窗的抖动实测就有
+  2.2%~8.2%（ADR 0008 §7.1），而 a-len 类的**run 间方差从来没量过**
+  （只有 conc 类量过：同一 manifest 同 seed 两次跑 fault 段差 2.3 倍）。
+  在 N=1 的情况下，2% 的差既不能说明"改善了"，也不能说明"没改善"。
+
+  产出（按重要性）：① a-len 类 run 间方差的第一个估计；② 1958 这个数能不能复现；
+  ③ v2 的可复现性判据（after 绝对 P95 相对差 ≤10%）在 len 类上的第一组数
+  （p5 的 after = 2216.9 ms）。
+
+  **判读规则（跑之前写死，跑完不许改）：**
+    目的量 = w3-w4 段 short.ttft 的 p95（判据①用的是短排队，这里同时记 ttft）。
+    · p6 落在 [1700, 2200]（与 p5 相对差 ≤13%）→ 同一水平：1958 可复现，
+      则"等槽截断没有改善排队"在这组配置上成立。
+    · p6 落在 (1200, 1700) → 两组相差 15%~40%，样本不足以定性，
+      必须第三组；**不许拿两组里好看的那个当结论**。
+    · p6 < 1200 → run 间方差 >40%，则 p5 与 p3 的 2% 差毫无意义，
+      且**所有单 run 的 a-len 结论都要重估**，包括 S6 报告那句"隔离净效果为负"。
+    · p6 > 2400 → 同理，说明 p5 落在偏低的一侧。
+
+  **本组不产出"修好/没修好"的结论**。N=2 只能给噪声底，不能给效果判定。
+  任何引用本组的报告必须同时写出 N=2 与上面那条判读规则，
+  不许只挑其中一次的数说事。'
