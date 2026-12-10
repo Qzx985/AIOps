@@ -39,6 +39,12 @@ GT_DIR = REPO / "eval" / "ground_truth"
 # 混进来会让分母随"我们后来诊断了哪些 run"而变——分母必须由预注册决定（conf/s5.yaml）。
 FORMAL_RUNS = tuple(f"f-{cls}-s{seed}" for cls in ("arrival", "len", "conc")
                     for seed in (101, 102, 103))
+# 混叠组（S5 第 3–6 项）。它不是正确率的分母（conf/s5.yaml::evaluation 只认 9 组 f-*），
+# 但"对齐之后还能不能判对"必须单独出数，否则混叠实验就只剩一个 P95 差值。
+ABLATION_RUNS = tuple(f"c-{arm}-s{seed}" for arm in ("burst", "conc")
+                      for seed in (101, 102, 103))
+EVAL_SETS = {"formal": FORMAL_RUNS, "ablation": ABLATION_RUNS,
+             "all": FORMAL_RUNS + ABLATION_RUNS}
 
 
 def blind(run_id: str) -> str:
@@ -54,7 +60,10 @@ def cause_map(spec: dict) -> dict[str, set[str]]:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--set", choices=sorted(EVAL_SETS), default="formal",
+                    help="评估集：formal=9 组 f-*（预注册分母，默认）；ablation=6 组 c-*")
     args = ap.parse_args()
+    eval_set = EVAL_SETS[args.set]
 
     spec = attrib.load_spec()
     cmap = cause_map(spec)
@@ -82,7 +91,7 @@ def main() -> int:
             return t0_cache[run_id]
 
         for r in rows:
-            if str(r["run_id"]) not in FORMAL_RUNS:
+            if str(r["run_id"]) not in eval_set:
                 # pilot / m-* / S3 的 run：不是评估集，包括进来会改分母
                 excluded["not_in_eval_set"] += 1
                 continue

@@ -6,7 +6,7 @@
 > S2 的详细交接单 `docs/handoff/S2-handoff.md` 保留作流程物证（其 §5 的 gather 方案已被证伪，见 S2 报告 §4.1）。
 > **S4 开工看 `docs/handoff/S4-handoff.md`**（S3 交接单 `S3-handoff.md` 同样保留作物证）。
 
-**当前状态**：`S5 进行中（分支 s5，从 main@ae09fd8 切出）` ｜ 最近更新 2026-12-10 ｜ 交接复验 127/71/G1 10/10 全过；四件事已拍板，`conf/s5.yaml` 与 ADR 0006 预注册完成
+**当前状态**：`S5 完成（G5 判据出数，混叠按 fail_mode 如实报「没对上」）` ｜ 最近更新 2026-12-10 ｜ 正式 9 组首选根因 **16/18 = 88.9%**；混叠 6 组 **16.3%**（容差 10%，未对齐）
 
 ---
 
@@ -156,11 +156,11 @@
 - [x] 拍板交接单 §5 四件事 → `conf/s5.yaml`（预注册词表/打分/混叠/无关变更/评估）+ `docs/adr/0006`（D-30~D-34）
 - [x] 协变量归因（到达率、队列长、生效配置值）——`src/p1/diag/attrib.py`，23 项自检
 - [x] 首选根因排序 + `evidence_json` 指到 request_id/batch_id ——`src/p1/diag/rank.py`，19 个事件已落库
-- [ ] 混叠组 1（突发流量，并发不变）
-- [ ] 混叠组 2（正常序列，并发下降）
-- [ ] 调到两组 P95 差 ≤ 预注册差值
-- [ ] 插一次无关 config 变更，检查是否误判
-- [ ] 误诊 / 记录不足案例整理
+- [x] 混叠组 1（突发流量，并发不变）——`c-burst-s{101,102,103}`（2.67→4.6 rps @45 s）
+- [x] 混叠组 2（正常序列，并发下降）——`c-conc-s{101,102,103}`（max_num_seqs 15→8 @45 s）
+- [ ] 调到两组 P95 差 ≤ 预注册差值 —— **没对上**：最接近 16.3%（容差 10%）。同配置同 seed 两次跑差 52.4%，噪声大于容差；按 `fail_mode` 如实报（S5 报告 §4.4）
+- [x] 插一次无关 config 变更，检查是否误判 —— `token_budget` 两臂各 3 seed，`attributed_config_keys` 从未出现它
+- [x] 误诊 / 记录不足案例整理 —— 3 个「证据不足」（`f-conc-s102` w4 为主案例，`f-len-s102` w0 次之）；无误诊
 
 ### S6 处置撤销
 - [ ] 指令解析 + 提案生成（含影响面、预期收益、回滚方案）
@@ -238,8 +238,8 @@ run_id 仍按本表 `f-{arrival|len|conc}-s{101,102,103}`；pilot 用 `s4-pilot-
 | 键 | c-burst | c-conc | 说明 |
 |---|---|---|---|
 | `workload.prompt_mix` | short | short | 与 S4 的 f-* 同一基座，跨阶段可比 |
-| `workload.arrival_rate_rps` | 2.67 → **X（pilot 定档）** | 2.67（不变） | X 扫描区间 [4.2, 6.0)；4.0 已被 S4 证伪 |
-| `config_changes` | `max_num_seqs` 15→8 @60s 是 c-conc 的；c-burst 只插 `token_budget` | 15→8 @45s + `token_budget` @60s | 无关变更两臂都插（D-34） |
+| `workload.arrival_rate_rps` | 2.67 → **4.6（pilot 定档）** | 2.67（不变） | X 扫描区间 [4.2, 6.0)；4.0 已被 S4 证伪。定档依据见 S5 报告 §4.4 |
+| `config_changes` | 只插 `token_budget` 16384→1536 @60s | `max_num_seqs` 15→8 @45s + `token_budget` @60s | 无关变更两臂都插（D-34）；60 s 落在 w3，onset 在 w2 |
 | `policy` | fcfs | fcfs | `batch_target=8`、`max_wait_ms=50` |
 | `workload.duration_s` / `discard_start_s` | 90 / 6 | 90 / 6 | 与 S4 一致 |
 | `fault_onset_s` | 45 | 45 | 只进 `eval/ground_truth/`（B.12） |
@@ -359,6 +359,7 @@ D:\AIOps\
 | 12-10 | S4 | **正式 9 组跑完，G4 六项判据全部出数**。`f-{arrival,len,conc}-s{101,102,103}`：请求数 400/348/390、250/233/236、236/216/253，**9 组全部 100% success、零 rejected/timeout/overflow**；热改执行延迟 +10.3/+7.0/+13.5 ms。检出 **9/9**；MTTD 散点按 seed 拉开成 **6 / 21 / 36 s**（pilot 阶段三类都等于 6 s，是单 seed 的假象），`detector_lag` 恒 0。告警 45 条 → **19 个事件**（26 条 merged_into；`f-len-s102` 出现三段，w0 误报独立成事件，说明合并只认窗口相邻、不会把误报吞进真事件）。证据里 **1,366 个 request_id 全部 join 回 requests**，窗口倒挂/检测早于窗末/合并异常均 0。**误报不是 0**：`service.queue_wait>200` 实测 **1/18**（5.6%，`f-len-s102` 的 w0 = 202.3，在 onset 前 24 s），`short.ttft>350` 0/18 但最大 346.1（**余量仅 +1%**）；跨 run 基线两条都 0/15。`error_rate>1%` **9 组一次没响**（最慢请求仍 < 120 s 超时线）。验收：`make accept` **9/9 全 10/10**、边界校验 **9/9 PASS**（含 f-conc 降上限后）、`make replay` **3/3 OK**、`make test` 126/126、组批器 71/71。**修了一个验收工具缺陷**：`s1_accept.py` 重建序列没带 `phases`，导致 6 组 phased run 的 G1-1 假失败（f-conc 单相位所以过）——差点被当成数据坏了白扔 6 组 run。阶段报告 `docs/reports/S4-stage-report.md` | **G4 通过** | `g4` | 合 main`2c1907f`、打 tag `g4`；S5 交接单已写 |
 | 12-10 | S5 | **接手复验 + 四件事拍板 + 预注册（未写业务代码）**。从 `main`(`ae09fd8`) 切 `s5`。复验：`make test` **127/127**（交接单写 126，多出 1 项是 `ad6cebe` 给 `s4_verify_diag.py` 加的「engine 死规则不在当前版本里」，**交接单数字没同步，不是回归**）、组批器 **71/71**、`make accept RUN_ID=f-arrival-s101` **G1 10/10**。拍板：①混叠两臂**全部新跑**（现有 P95 差 3–6 倍；且 `set_max_num_seqs ≥ batch_target` 把 conc 臂卡死在 8，只能弱化 burst 臂）；②P95 对齐用**故障段整窗 w2–w4 × 3 seed 池化**（整段 p95 会被逐条相同的正常段稀释成假对齐）；③「无关变更」改 `token_budget`——fcfs 的 `_pack()` 首行就 return，**结构上可证明为 no-op**，比 max_num_seqs 15→14「幅度小」更硬；④误诊案例按 A→B→C 优先级从真实数据取，不编。配套：`conf/s5.yaml`（4 项词表 + 12 个 term 的加性打分 + 混叠/无关变更/盲化评估 + known_limits）、`docs/adr/0006`（D-30~D-34）。**两个自检发现**：`batch_token_up` 最初指向了一个没有基线的协变量（已改 `batch_token_p95_ratio`）；`error_rate` 协变量恒 0 只能登记为「无信息」，不许当成「已覆盖」 | G5 未过（链路未建） | — | 协变量抽取（纯读库）：`src/p1/diag/attrib.py` |
 | 12-10 | S5 | **协变量 + 归因链路跑通（19 个事件落库，正确率出数）**。`attrib.py`（23 项自检）+ `rank.py`（22 项）+ `diagnosis_row`/`clear_diagnoses` + `s5_attribute.py` + `eval/s5_score.py`；`make test` **172 项**。九组正式 f-* 的 19 个事件全部落 `diagnoses`，**指针 join 0 缺失**（request 345 / batch 136）。**首选根因正确率 16/18 = 88.9%**（onset 后）；onset 前 1 个事件（`f-len-s102` w0 误报窗）给空根因，`pre_onset_attribution_rate` = 0/1。**两个错都出自同一机制**：`f-conc-s102` 的首报在 **w4**（MTTD 36 s），而 `config_lowered_recent` 只回看 15 s，45 s 的下调距 w4 已 21 s → 主证据丢失，最高分只剩 0.20 → 判"证据不足"。这是**规则的结构性弱点**（把"配置下调"当事件而非状态），不是实现 bug——定义在 `conf/s5.yaml` 里写死了回看窗，我**没有事后改它**（B.10），如实当 G5 的"记录不足"案例报。另两条发现：①`batch_token_p95_high`（2048）实测一次没触发（批内 token p95 126–1171），与 S4 的 engine 死规则同构；②`window_index_of` 传"窗末纳秒"容易把 w2 当 w3（自检里踩了一次，红的是测试预期不是代码）。**修了两处测试预期**：tie-break 断言写成"前两名 = 顺序表前两名"（错，长度类型分数本就不同），改为检查排序不变式 | G5 未过（差混叠） | — | 混叠 pilot 定档 c-burst 的 `to` |
+| 12-10 | S5 | **混叠六组跑完 + 对齐失败 + 报告**。代码：`s5_align.py`（池化 + 逐窗）、`s5_make_manifests.py`、`eval/s5_score.py --set`。GPU：pilot 2 组（4.6/5.0）、正式 `c-conc-s{101,102,103}`（236/216/253 条，全 success）、`c-burst-s{101,102,103}`（333/290/336，全 success）。**对齐没对上**：burst 池化 **562.1** vs conc **661.9**，|Δ|/mean **16.3%**（容差 10%）；逐 seed 48.2/23.6/23.2%。**原因是噪声不是调不够**：同一份 manifest（除 run_id/notes 逐字相同）同 seed 跑两次，4.6 档池化 640.3 vs **374.5**（差 52.4%，比值 1.71×）；conc 跨 seed 极差 3.7×。按 `tuning.fail_mode` 如实报，**不用正式数据回头调 X**。**两臂形状不同**：burst 单调上升（287/334/588），conc 是"某窗尖峰+其余贴地"（273/1057/217），`c-conc-s102` 三窗 227/262/221 **零告警**——conc 臂的检出本身是 seed 依赖的。**归因不被混叠动摇**：c-* 11 个事件 **11/11 判对**，靠的是 rps 比与生效配置值，不是 P95 大小。**无关变更 6/6 执行、0 次误判**：`attributed_config_keys` 全集只有 `max_num_seqs`，而 `observed_config_keys` 里确实出现过 `token_budget`（看见了、记下了、排除了）。**修正一个自己的预测**：第 3 步说 `batch_token_p95_high` 可能"一次都不触发"，跑完 15 组发现它触发过 1 次（`f-len-s103` w2 批内 2,126），且未改变任何判定——正确说法是"几乎不起作用"。验收：`make accept` 6/6、边界 2/2、`make test` 172/172、组批器 75/75、指针 345/187 join 0 缺失。阶段报告 `docs/reports/S5-stage-report.md` | **G5 判据出数**（正确率 88.9% + 3 个记录不足案例；混叠按 fail_mode 报未对齐） | — | 合 main 前全绿复核 → S6 |
 
 
 
