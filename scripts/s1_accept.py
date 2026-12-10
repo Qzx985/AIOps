@@ -110,7 +110,7 @@ def main() -> int:
     plan = lg.build_plan(seed=man.seed, rate=man.arrival_rate_rps,
                          duration_s=man.duration_s, pool=pool,
                          prompt_mix=man.prompt_mix, max_tokens=man.max_tokens,
-                         long_ratio=man.long_ratio)
+                         long_ratio=man.long_ratio, phases=man.phases)
     check("同 seed 重建的序列 hash == 记录值（G1-1）",
           plan.sha256() == summary.get("plan_sha256"),
           f"{plan.sha256()[:16]} vs {str(summary.get('plan_sha256'))[:16]}")
