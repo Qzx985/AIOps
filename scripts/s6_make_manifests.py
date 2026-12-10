@@ -33,6 +33,12 @@ sys.path.insert(0, str(REPO / "src"))
 RUNS = REPO / "conf" / "runs"
 GT = REPO / "eval" / "ground_truth"
 BASE_RATE = 2.67
+
+# arrival 类必须单独定负载：基座 10 槽在 2.67 rps 下 w0 p95 已达 638 ms
+# （a-arrival-s101 实测），既过不了"基座 < 300"的门槛，也谈不上"处置有余量"。
+# 所以 arrival 的基座率与阶跃强度由命令行给，值写进 manifest（可追溯）。
+ARRIVAL_DEFAULT_BASE = 1.7
+ARRIVAL_DEFAULT_SURGE = 3.5
 ONSET_S = 21.0
 ACTION_AT_S = 51.0
 UNDO_AT_S = 81.0
@@ -51,7 +57,7 @@ CLASSES = {
         "undo_desc": "第 81 s 起撤销那次恢复（调回下调值）",
     },
     "arrival": {
-        "phases": [(0.0, BASE_RATE), (ONSET_S, 5.0)],
+        "phases": None,      # 由 --base-rate / --surge 填（见 ARRIVAL_DEFAULT_*）
         "changes": [(0.5, "max_num_seqs", 10)],   # 基座 10：给"调容量"留方向
         "base_slots": 10,
         "fault_desc": "第 21 s 起到达率阶跃到 5.0 rps",
@@ -106,9 +112,9 @@ def plan_block(run_id: str) -> str:
             f"  undo_of: '{apply_id}'\n")
 
 
-def notes(cls: dict, seed: int) -> str:
+def notes(cls: dict, seed: int, base_rate: float = BASE_RATE) -> str:
     return (f"S6 处置组，seed={seed}。\n\n"
-            f"  基座：short@{BASE_RATE:g} rps / fcfs / batch_target=8 / max_wait=50 / "
+            f"  基座：short@{base_rate:g} rps / fcfs / batch_target=8 / max_wait=50 / "
             f"并发上限 {cls['base_slots']}。\n"
             f"  {cls['fault_desc']}；{cls['action_desc']}；{cls['undo_desc']}。\n"
             f"  变更与动作的中性调度见 phases / config_changes / action_plan；\n"
@@ -119,14 +125,15 @@ def notes(cls: dict, seed: int) -> str:
             f"  开跑前必须两个 action 都已在账本里 approved（ADR 0007 D-38）。")
 
 
-def write(run_id: str, seed: int, name: str, cls: dict, dry: bool) -> None:
+def write(run_id: str, seed: int, name: str, cls: dict, dry: bool,
+          *, base_rate: float = BASE_RATE) -> None:
     text = HEADER.format(run_id=run_id, seed=seed) + "\n" + (
         f"run_id: {run_id}\n"
         "policy: fcfs\n"
         f"seed: {seed}\n"
         "workload:\n"
         "  prompt_mix: short\n"
-        f"  arrival_rate_rps: {BASE_RATE:g}\n"
+        f"  arrival_rate_rps: {base_rate:g}\n"
         f"  duration_s: {DURATION_S:g}\n"
         "  max_tokens: 64\n"
         "  max_in_flight: 512\n"
@@ -142,7 +149,7 @@ def write(run_id: str, seed: int, name: str, cls: dict, dry: bool) -> None:
         "engine: vllm 0.34.0\n"
         f"{changes_block(cls['changes'])}"
         f"{plan_block(run_id)}"
-        f"notes: '{notes(cls, seed)}'\n")
+        f"notes: '{notes(cls, seed, base_rate)}'\n")
     p = RUNS / f"{run_id}.yaml"
     if dry:
         print(f"--- {p.name} ---\n{text}")
@@ -183,11 +190,23 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--class", dest="klass", required=True, choices=sorted(CLASSES))
     ap.add_argument("--seeds", nargs="+", type=int, default=[101, 102])
+    ap.add_argument("--base-rate", type=float, help="arrival 类的基座到达率（默认 1.7）")
+    ap.add_argument("--surge", type=float, help="arrival 类的阶跃到达率（默认 3.5）")
+    ap.add_argument("--tag", help="run_id 里加一段标签（pilot 用，如 p17）")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
+    cls = dict(CLASSES[args.klass])
+    base_rate = BASE_RATE
+    if args.klass == "arrival":
+        base_rate = args.base_rate if args.base_rate is not None else ARRIVAL_DEFAULT_BASE
+        surge = args.surge if args.surge is not None else ARRIVAL_DEFAULT_SURGE
+        cls["phases"] = [(0.0, base_rate), (ONSET_S, surge)]
+        cls["fault_desc"] = f"第 21 s 起到达率从 {base_rate:g} 阶跃到 {surge:g} rps"
+        cls["base_rate"] = base_rate
+    tag = f"-{args.tag}" if args.tag else ""
     for seed in args.seeds:
-        write(f"a-{args.klass}-s{seed}", seed, args.klass, CLASSES[args.klass],
-              args.dry_run)
+        write(f"a-{args.klass}{tag}-s{seed}", seed, args.klass, cls,
+              args.dry_run, base_rate=base_rate)
     return 0
 
 
