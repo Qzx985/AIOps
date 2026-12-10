@@ -71,6 +71,8 @@ def main() -> int:
     ap.add_argument("--burst-run", action="append", default=[])
     ap.add_argument("--conc-run", action="append", default=[])
     ap.add_argument("--windows", nargs="+", type=int, default=[2, 3, 4])
+    ap.add_argument("--per-window", action="store_true",
+                    help="逐窗打印（看故障段每个窗是不是都越线；池化会掩盖这件事）")
     ap.add_argument("--tolerance-pct", type=float, default=None)
     args = ap.parse_args()
 
@@ -88,6 +90,16 @@ def main() -> int:
         per: dict[str, list[float]] = {}
         for rid in burst_runs + conc_runs:
             per[rid] = fault_window_ttft(store, rid, args.windows)
+        if args.per_window:
+            print(f"逐窗 short.ttft.p95（阈值 350，看每个故障窗是不是都越线）")
+            for rid in burst_runs + conc_runs:
+                cells = []
+                for w in args.windows:
+                    v = fault_window_ttft(store, rid, [w])
+                    p = timing.pct(v, 0.95)
+                    cells.append(f"w{w}={'-' if p is None else f'{p:.0f}'}({len(v)})")
+                print(f"  {rid:<28} " + "  ".join(cells))
+            print()
 
     def pooled(runs: list[str]) -> tuple[float | None, int]:
         allv = [v for rid in runs for v in per[rid]]
