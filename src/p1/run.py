@@ -940,14 +940,6 @@ async def apply_action_plan(man: Manifest, base_url: str, store: obsdb.ObsDB,
                 break
             await asyncio.sleep((d - 50_000_000) / timing.NS_PER_S if d > 50_000_000
                                 else min(d, 5_000_000) / timing.NS_PER_S)
-        # 撤销之前先闭合被撤销动作的观察窗：它的 w3–w4 恰好在这一刻结束。
-        # 顺序不能反：undo 会把 apply 标成 undone（终态），之后再也写不进 observed 行，
-        # 而"处置有效吗"这个结论正是靠那条行。这是时序问题，不是状态机太严。
-        if item["undo_of"]:
-            closed = execute.observe(store, item["undo_of"], man.run_id, actor="agent:s6")
-            print(f"[observe] {item['undo_of']}: after p95 "
-                  f"{closed['p95_after_ms']} ms（故障段 {closed['p95_fault_ms']} ms，"
-                  f"差 {closed['delta_pct_vs_fault']}%）", flush=True)
         res = execute.apply(store, item["action_id"], base_url, run_id=man.run_id,
                             actor="agent:s6", undo_of=item["undo_of"])
         out.append({"at_s": item["at_s"], **res})
@@ -956,6 +948,62 @@ async def apply_action_plan(man: Manifest, base_url: str, store: obsdb.ObsDB,
               f"{(res['applied_ns'] - target) / timing.NS_PER_MS:+.1f} ms"
               + ("；撤销" if item["undo_of"] else "") + "）", flush=True)
     return out
+
+
+def close_action_windows(man: Manifest, store: obsdb.ObsDB,
+                         actions: list[dict[str, Any]]) -> None:
+    """run 结束后闭合账本上的观察窗（S6）。
+
+    顺序是硬的，改一处就会得到一个错的结论：
+
+    1. 先闭合**正向动作**的观察窗（w3–w4）。它必须在 `undone` 之前——
+       `undone` 是终态，写完就再也写不进 `observed`；
+    2. 再标 `undone`（ts 用撤销当时的真实生效时刻，见 execute.mark_undone）；
+    3. 最后闭合**撤销动作**自己的观察窗（w5–w6）。
+
+    为什么不在 81 s 当场闭合：那一刻 requests 行还没落库（run 结束时才批量写），
+    只有内存里的记录可用，而在飞的慢请求还没回来，用内存算会把 after 段算好——
+    那是系统性偏差，方向恰好支持"处置有效"。宁可晚几十秒，用完整的数据算。
+    """
+    from p1.agent import execute  # noqa: PLC0415
+
+    undone_at: dict[str, int] = {}
+    for res in actions:
+        if res.get("undo_of"):
+            undone_at[res["undo_of"]] = int(res["applied_ns"])
+
+    for item in man.action_plan:
+        aid = item["action_id"]
+        if item["undo_of"]:
+            continue
+        try:
+            r = execute.observe(store, aid, man.run_id, actor="agent:s6")
+            print(f"[observe] {aid}: after p95 {r['p95_after_ms']} ms "
+                  f"（故障段 {r['p95_fault_ms']} ms，差 {r['delta_pct_vs_fault']}%，"
+                  f"{'达到' if r['effect_met'] else '未达到'} "
+                  f"{r['effect_min_pct']}% 门槛）", flush=True)
+        except RuntimeError as e:
+            print(f"[observe-fail] {aid}: {e}", flush=True)
+            continue
+
+    for original, ts in undone_at.items():
+        try:
+            execute.mark_undone(store, original, f"{man.run_id}|undo", ts_ns=ts)
+            print(f"[undone] {original} ← {man.run_id}|undo（ts={ts}）", flush=True)
+        except RuntimeError as e:
+            print(f"[undone-fail] {original}: {e}", flush=True)
+
+    for item in man.action_plan:
+        if not item["undo_of"]:
+            continue
+        try:
+            r = execute.observe(store, item["action_id"], man.run_id, actor="agent:s6")
+            print(f"[observe] {item['action_id']}: undo 段 p95 {r['p95_after_ms']} ms vs "
+                  f"故障段 {r['p95_fault_ms']} ms，回归 "
+                  f"{r.get('undo_regression_pct')}%"
+                  f"（容差 {r['undo_tolerance_pct']}%）", flush=True)
+        except RuntimeError as e:
+            print(f"[observe-fail] {item['action_id']}: {e}", flush=True)
 
 
 def run_once(man: Manifest, *, db_path: Path, skip_guard: bool = False,
@@ -1111,6 +1159,9 @@ def run_once(man: Manifest, *, db_path: Path, skip_guard: bool = False,
         brows = _batch_rows(info.get("session_dir"), man.run_id, man.policy)
         nb = store.insert_batches(brows)
         n = store.insert_requests(rows)
+        # S6：请求已落库，此时才闭合账本上的观察窗（原因见 close_action_windows）
+        if man.action_plan:
+            close_action_windows(man, store, actions)
         print(f"[db] 写入 {n} 行（含 {len(warm)} 条 warmup）+ {nb} 个批次", flush=True)
         store.finish_run(man.run_id)
 

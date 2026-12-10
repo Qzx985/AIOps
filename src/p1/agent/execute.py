@@ -103,45 +103,62 @@ def apply(store: Any, action_id: str, base_url: str, *, run_id: str,
         observe_window_s=float(window_s), observe_start_ns=applied_ns,
         observe_end_ns=None, result=None).params())
 
-    # ③ 若这是撤销：在被撤销的动作上追加 undone
-    if undo_of:
-        prev = store.current_action_state(undo_of)
-        if prev is None:
-            raise RuntimeError(f"undo_of={undo_of} 不在账本里")
-        store.append_action(action_row(
-            action_id=undo_of, seq=int(prev["seq"]) + 1, ts_ns=applied_ns,
-            status="undone", action_type=str(prev["action_type"]), actor=actor,
-            incident_id=prev["incident_id"], undo_of_action_id=action_id,
-            result={"undone_by": action_id, "ts_ns": applied_ns}).params())
+    # ③ 撤销动作**不在这里**把被撤销动作标成 undone，见 mark_undone 的说明
 
     return {"action_id": action_id, "applied_ns": applied_ns, "key": key,
             "old": resp.get("old", old_val), "new": resp.get("new", to_val),
             "target_config_version": target_version, "undo_of": undo_of}
 
 
-def segment_p95(store: Any, run_id: str, windows: list[int]) -> tuple[float | None, int]:
-    """某几个整窗里 short ttft 的池化 p95（与 S5 的混叠口径同一条算法）。"""
+# 一条观测：(planned_ns, prompt_class, status, ttft_ms)。
+# 之所以把它抽象出来，是因为**观察窗在 run 进行中就要闭合**（81 s），
+# 而 requests 行要等 run 结束才批量落库 —— 那时库里什么都查不到。
+# 所以同一份算法要能吃两种来源：库里的行，或负载器内存里的记录。
+Series = list[tuple[int, str, str, float | None]]
+
+
+def series_from_db(store: Any, run_id: str) -> tuple[Series, Any]:
     from p1.diag import rules as dg  # noqa: PLC0415
 
     run = store.conn.execute(
         "SELECT load_t0_ns, discard_start_s, duration_s FROM runs WHERE run_id=?",
         (run_id,)).fetchone()
     if run is None or run["load_t0_ns"] is None:
-        return None, 0
+        raise RuntimeError(f"{run_id}: 缺 load_t0_ns，算不出窗口")
     _rules, det = dg.load_rules()
     wins = dg.build_windows(int(run["load_t0_ns"]), float(run["discard_start_s"] or 0.0),
                             float(run["duration_s"]), float(det.get("window_s", 15)))
+    rows = store.conn.execute(
+        """SELECT request_id, planned_ns, arrived_ns, enqueued_ns, processing_start_ns,
+                  first_token_ns, finish_ns, prompt_class, output_tokens, status
+             FROM requests WHERE run_id=? AND is_warmup=0 AND planned_ns IS NOT NULL""",
+        (run_id,)).fetchall()
+    series: Series = []
+    for r in rows:
+        d = timing.derive(dict(r))
+        series.append((int(r["planned_ns"]), str(r["prompt_class"]),
+                       str(r["status"]), d["ttft_ms"]))
+    return series, wins
+
+
+def p95_of(series: Series, wins: list[Any], windows: list[int]) -> tuple[float | None, int]:
+    """某几个整窗里 short ttft 的池化 p95（与 S5 的混叠口径同一条算法）。"""
     by = {w.index: w for w in wins}
     missing = [i for i in windows if i not in by]
     if missing:
         return None, 0
     lo, hi = by[windows[0]].start_ns, by[windows[-1]].end_ns
-    vals = [s.ttft_ms for planned_ns, s in dg.collect_samples(store.conn, run_id)
-            if lo <= planned_ns < hi and s.prompt_class == "short"
-            and s.status == "success" and s.ttft_ms is not None]
+    vals = [t for planned, cls, st, t in series
+            if lo <= planned < hi and cls == "short" and st == "success" and t is not None]
     if not vals:
         return None, 0
     return timing.pct(vals, 0.95), len(vals)
+
+
+def segment_p95(store: Any, run_id: str, windows: list[int]) -> tuple[float | None, int]:
+    """从库里算（用于 run 结束后复核 / 撤销动作的观察）。"""
+    series, wins = series_from_db(store, run_id)
+    return p95_of(series, wins, windows)
 
 
 def observe(store: Any, action_id: str, run_id: str, *, actor: str = "agent:s6") -> dict:
@@ -161,9 +178,10 @@ def observe(store: Any, action_id: str, run_id: str, *, actor: str = "agent:s6")
     if st is None or str(st["status"]) != "executed":
         raise RuntimeError(f"{action_id}: 只有 executed 的动作能闭合观察窗"
                            f"（当前 {(str(st['status']) if st else '???')}）")
-    after_p95, n_after = segment_p95(store, run_id, list(seg[watch_key]))
-    fault_p95, n_fault = segment_p95(store, run_id, list(seg["fault"]))
-    base_p95, n_base = segment_p95(store, run_id, list(seg["baseline"]))
+    series, wins = series_from_db(store, run_id)
+    after_p95, n_after = p95_of(series, wins, list(seg[watch_key]))
+    fault_p95, n_fault = p95_of(series, wins, list(seg["fault"]))
+    base_p95, n_base = p95_of(series, wins, list(seg["baseline"]))
     if after_p95 is None:
         raise RuntimeError(f"{action_id}: after 段没有可用样本，观察窗不成立")
     delta_pct = ((after_p95 - fault_p95) / fault_p95 * 100) if fault_p95 else None
@@ -175,6 +193,7 @@ def observe(store: Any, action_id: str, run_id: str, *, actor: str = "agent:s6")
         "n": {"baseline": n_base, "fault": n_fault, "after": n_after},
         "delta_pct_vs_fault": None if delta_pct is None else round(delta_pct, 1),
         "watch_segment": watch_key,
+
         "effect_min_pct": spec["judgement"]["effect"]["effect_min_pct"],
         "undo_tolerance_pct": spec["judgement"]["undo"]["tolerance_pct"],
         "segments": {k: list(v) for k, v in seg.items()},
@@ -203,6 +222,32 @@ def observe(store: Any, action_id: str, run_id: str, *, actor: str = "agent:s6")
         + int(float(cur["observe_window_s"]) * timing.NS_PER_S),
         result=result).params())
     return result
+
+
+def mark_undone(store: Any, original: str, undo_action_id: str, *, ts_ns: int,
+                actor: str = "agent:s6") -> None:
+    """把被撤销的动作标成 `undone`。**必须在它的观察窗闭合之后**才调用。
+
+    为什么不是撤销一发生就标：`undone` 是终态，一旦写进去，
+    "处置有效吗"那条 `observed` 行就再也写不进来了，而它正是整个实验的结论载体。
+    所以顺序是：撤销生效（config_changes 当场落）→ run 结束、请求落库 →
+    闭合 apply 的观察窗 → 再标 undone。
+
+    `ts_ns` 仍然是**撤销真实生效时刻**（81 s 抓到的 applied_ns），
+    不是"现在"。B.14 禁的是事后**编造**时间点，不是延迟持久化一个真实抓到的时刻。
+    """
+    prev = store.current_action_state(original)
+    if prev is None:
+        raise RuntimeError(f"{original} 不在账本里")
+    if str(prev["status"]) != "observed":
+        raise RuntimeError(
+            f"{original} 当前是 {prev['status']}，必须先闭合观察窗（observed）再标 undone；"
+            f"否则 observed 行永远写不进来")
+    store.append_action(action_row(
+        action_id=original, seq=int(prev["seq"]) + 1, ts_ns=int(ts_ns),
+        status="undone", action_type=str(prev["action_type"]), actor=actor,
+        incident_id=prev["incident_id"], undo_of_action_id=undo_action_id,
+        result={"undone_by": undo_action_id, "ts_ns": int(ts_ns)}).params())
 
 
 def watch_segment(params: dict[str, Any]) -> str:
