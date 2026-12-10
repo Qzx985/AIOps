@@ -206,7 +206,7 @@
 - [ ] holdout seed **901**（PLAN 原定，从未跑过）。**禁止用 101~104**：它们已参与 S6 的判断，尤其 `a-conc-s103` 是四条正结果之一
 - [ ] 每类 1 组 + 正常 1 组（conc / arrival / len / normal，共 4 组）；`a-len` 只作探索，不参与 G7 判定（方差 2.1×，N=1 判不了）
 - [ ] **判据不测排队 p95**：用 after 绝对 P95（±15%）、prefill（≤300）、混装批次数、事件级越线窗——依据 `S6-v2-stage-report.md` §8
-- [ ] **实现 `make eval`**（现在还是 `exit 1`）：G7 要"读 ground truth 打分"，这条命令不存在就出不了分
+- [x] **实现 `make eval`**（2026-12-10，`eval/s7_score.py`）：读 ground truth + 库，按 v2 判三条 + 事件；`--selftest` **14 项**（含 7 个负例：effect/undo/not_measured/no_fault/误报/eval_windows/非 holdout guard）；`make test` 288
 - [ ] 分数**只在 freeze 之后**写；通过才打 `g7`，不通过则报告写清哪条没过、**不许改判据重判**
 
 ### S8 报告与仓库
@@ -355,7 +355,8 @@ D:\AIOps\
 └── docs/           # ADR、阶段报告（reports/S0-stage-report.md …）
 ```
 
-`make env / serve / run / replay / accept / inject / diag / eval / report / clean`
+`make env / serve / run / replay / accept / eval / clean` —— 已实现；
+`make inject / diag / report` 仍属 S4/S5/S8，尚未实现（`eval` 已于 2026-12-10 落地，见 `eval/s7_score.py`）。
 
 ---
 

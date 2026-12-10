@@ -63,6 +63,7 @@ test:
 	$(PYTHON) scripts/s6_verify_propose.py
 	$(PYTHON) scripts/s6_verify_plan.py
 	$(PYTHON) scripts/s6_verify_judge.py
+	$(PYTHON) eval/s7_score.py --selftest
 
 # ---------------------------------------------------------------- 清理
 # 只删可重建的东西。观测库和 results/ 是实验记录，删了就没有第二次，
@@ -73,5 +74,12 @@ clean:
 	@echo "已清理缓存；观测库与 results/ 未动"
 
 # ---------------------------------------------------------------- 未实现
-inject diag eval report:
+# ---------------------------------------------------------------- 评测（S7 / G7）
+# 打分器只读：不写库、不改 conf。默认只看 holdout（前缀 h-）；
+# 想复判历史 run 就给 PREFIX（如 PREFIX=a-conc）或直接用 eval/s7_score.py --run-id。
+PREFIX ?=
+eval:
+	$(PYTHON) eval/s7_score.py $(if $(PREFIX),--prefix $(PREFIX),)
+
+inject diag report:
 	@echo "$@ 属于 S4/S5/S7/S8，尚未实现" && exit 1

@@ -108,19 +108,22 @@ S6-v2 量出来的稳定性差别极大，所以**不是所有指标都能进门
 2. `results/<run_id>/`、`eval/ground_truth/<run_id>.json`
 3. **holdout 分数表**（冻结之后才写）：每 run 的四段 p95 + 越线窗数 + v2 判定 + fail_mode
 4. `docs/reports/S7-holdout-report.md`：结论 + 与 S6 四组正结果的对照 + 失败项的解释
-5. `make eval` 的实现（G7 要"读 ground truth 打分"，现在是 `exit 1`）
 6. `git tag freeze` 与 `git tag g7`（**g7 只在真的通过时才打**）
+
+> **`make eval` 已落地**（2026-12-10）：`eval/s7_score.py`，`--selftest` 14 项负例自检，
+> 默认只看 `h-` 前缀。它内置一个 guard——**只要有一个 run 不是 holdout，就判 `N/A` 而不是 `PASS`**，
+> 防"拿历史 run 的复判成绩宣称 G7 通过"。
 
 ---
 
 ## 8. 我建议的执行顺序
 
 ```
-0. 先实现 make eval（冻结的应该是"能出分的完整链路"，不是半个）
+0. make eval 已落地（2026-12-10，含 14 项负例自检）
 1. 本方案经你确认 → 写 conf/runs/h-*-s901.yaml 并 commit
 2. git tag freeze（指向该 commit）
 3. 提案 → 你逐条 approve（6 条）→ 逐个 make run（4 组）
-4. 跑完才写分数；对照 §4 判据逐条判
+4. 跑完才写分数：make eval（默认只看 h-）
 5. 通过 → tag g7；不通过 → 报告写清哪条没过，不改判据
 ```
 
