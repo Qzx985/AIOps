@@ -158,11 +158,42 @@ join ground_truth 现算。`src/p1/diag/` 与 `src/p1/agent/` 里不许出现该
 | 4 | `f-conc` 热改不是引擎参数，故障性质有偏移 | §5 已写明；报告用词必须是"服务侧并发上限" |
 | 5 | 故障前窗口只有 2–3 个，窗内样本约 40 | 不单独下结论，只作同 run 对照 |
 | 6 | `error_rate` 可能全程不触发 | 报告写明"该规则在本次强度下未被激活"，不许写成"没有问题" |
+| 7 | **`run_id` 的 `f-` 前缀本身是泄漏**：`f-arrival-s101` 这个名字直接点明类别，而 `runs.run_id` 必然被诊断程序读到 | PLAN §6 的命名规则不能改（S7 的 `-s901` 有同类问题）。缓解：manifest 的"不含类别"做成**可执行断言 + 负向测试**（`scripts/s4_verify_inject.py`）；诊断程序**不得据 `run_id` 分支**，S5 误诊评估按 `run_id` 盲化，报告中写明这条残余泄漏 |
 
 ## 9. 验证
 
 - `conf/slo_v2.yaml` 在跑任何 `f-*` / `n-s102,103` / `s4-pilot-*` 之前 commit；
-- `make test` 72/72 与组批器自检 63/63 不受影响（本步只加配置与文档）；
+- `make test` 97/97（S1 的 72 项 + 新增 `s4_verify_inject.py` 25 项），组批器自检 63/63 不受影响；
 - `conf/slo.yaml` v1 **零改动**（`git diff conf/slo.yaml` 应为空）；
 - pilot 三组（`s4-pilot-*`）验证：三类各自能被检出、故障前窗口不误报 ——
   **pilot 通过之前不写正式 `f-*-s102/s103` 的 manifest**，那 18 个 run_id 每个只能跑一次。
+
+## 10. D-27 故障在文件层面的两分法（实现时定的）
+
+B.12 把"根因 / 注入时刻 / 类别"锁在 `eval/ground_truth/`，而 `make run` 走的是
+`src/p1/run.py`，它不在 `eval/` 下。于是出现一个看似矛盾的要求：
+**执行注入的程序必须知道"第 45 秒要做什么"，但不许知道"这是一次故障"。**
+
+解法是把一次注入拆成两半：
+
+| 写在哪 | 内容 | 谁读得到 |
+|---|---|---|
+| `conf/runs/<run_id>.yaml` | `workload.phases`（换到达率 / 换混合比）、`config_changes`（改并发上限） | 任何程序。它是**一次普通的调度变更**——真实运维里本来就看得见（`config_changes` 表就是为它建的） |
+| `eval/ground_truth/<run_id>.json` | "第 45 秒那次变更属于 f-arrival 类"，含 `fault_onset_s` | 只有 `eval/` 下程序 |
+
+因此 `run.py` 的 manifest 键名刻意定为 `config_changes` 而不是 `fault_*`，
+其校验只问"这个键能不能热改"，不问"它是不是故障"。
+
+**这个拆分还顺手保证了两件事**：
+
+1. `inject_fault.py` 的 manifest 生成带**可执行断言**：序列化后若出现
+   `f-arrival` / `fault_class` / `root_cause` / `label` / `is_holdout` 直接退出，
+   并且自检里有一条**负向测试**（故意塞进一处泄漏，检测器必须抓到）——
+   否则这条断言可能永远返回"干净"而等于没写。
+2. **单因子**：三类故障的 onset 前段必须与一个纯正常 run 的前缀逐条相同
+   （`f-conc` 要求整段相同，因为它只改配置不改负载）。
+   不成立就说明故障段的差异不能唯一归因，属于实验设计错误，不是统计问题。
+
+`fault_onset_ns` 的绝对时刻依赖 `runs.load_t0_ns`，跑起来才知道，
+所以 ground truth 只存相对量 `fault_onset_s` + 换算规则 `fault_onset_ref`，
+由 `eval/` 现算。

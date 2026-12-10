@@ -29,7 +29,7 @@ import socket
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -51,6 +51,9 @@ READY_TIMEOUT_S = 240.0
 MANIFEST_KEYS = {
     "run_id", "policy", "seed", "workload", "policy_config", "service_config",
     "model_revision", "engine", "notes",
+    # S4：运行中要执行的中性调度。见下方 CONFIG_CHANGE_KEYS 的说明——
+    # 这里刻意不叫 fault_*，manifest 是 run.py（src/p1）读的，不许带根因标签（B.12）。
+    "config_changes",
 }
 # 策略参数（S2）：与 policy 一起预注册，跑完不许改。
 # max_wait 决定"等待"与"填充"的权衡，放在服务配置里会让它躲过 manifest 哈希，
@@ -61,7 +64,24 @@ POLICY_KEYS = {"max_wait_ms", "starvation_n", "batch_target", "token_budget"}
 WORKLOAD_KEYS = {
     "prompt_mix", "arrival_rate_rps", "duration_s", "max_tokens",
     "max_in_flight", "long_ratio", "discard_start_s",
+    # S4：多相位负载。`[{start_s, arrival_rate_rps, prompt_mix}, ...]`，
+    # 第 0 相位必须从 0 s 起且与 workload 的基座值一致（否则两处定义打架）。
+    "phases",
 }
+# S4：运行中途要执行的配置变更 `[{at_s, key, value}, ...]`。
+#
+# **为什么 manifest 里不叫 "fault"**：manifest 由 src/p1/run.py 读取，
+# 而 run.py 不属于 eval/。若在这里写 `fault: f-arrival` 或 `fault_onset_s`，
+# 等于把故障类别与注入时刻交给一个非 eval 程序读，B.12 的标签隔离当场破掉。
+#
+# 所以这里只声明"第 at_s 秒把 key 改成 value"——这是一次普通的配置变更，
+# 真实运维里本来就看得见（config_changes 表就是为它建的）。
+# "这次变更是 f-arrival 类故障的注入"这层对应关系只写在
+# eval/ground_truth/<run_id>.json 里，只有 eval/ 下程序能读。
+CONFIG_CHANGE_KEYS = {"at_s", "key", "value"}
+# 目前只支持热改组批器的并发上限（D-25）。不许在这里悄悄塞引擎参数：
+# 引擎参数改了必须重启，那是另一条路，不能伪装成热改。
+CONFIG_CHANGE_ALLOWED = {"max_num_seqs"}
 
 
 @dataclass
@@ -89,6 +109,16 @@ class Manifest:
     engine: str
     notes: str
     path: Path
+    # S4：None 表示单相位（= S3 及之前的行为）
+    phases: list[lg.Phase] | None = None
+    config_changes: list[dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def fault_phase_start_s(self) -> float | None:
+        """第 2 相位（若存在）的起始秒。中性：只问"负载什么时候换了脸"。"""
+        if not self.phases or len(self.phases) < 2:
+            return None
+        return self.phases[1].start_s
 
     @classmethod
     def load(cls, path: str | Path) -> "Manifest":
@@ -117,6 +147,8 @@ class Manifest:
                   "max_in_flight"):
             if k not in wl:
                 raise ValueError(f"manifest.workload 缺 {k}（{p}）")
+        phases = _parse_phases(wl.get("phases"), p)
+        changes = _parse_config_changes(raw.get("config_changes"), p)
         return cls(
             run_id=str(raw["run_id"]),
             policy=str(raw["policy"]),
@@ -141,7 +173,78 @@ class Manifest:
             engine=str(raw.get("engine", "")),
             notes=str(raw.get("notes", "")),
             path=p,
+            phases=phases,
+            config_changes=changes,
         )
+
+
+def _parse_phases(raw: Any, p: Path) -> list[lg.Phase] | None:
+    """manifest.workload.phases → [lg.Phase]。缺失即 None（单相位）。"""
+    if raw is None:
+        return None
+    if not isinstance(raw, list) or not raw:
+        raise ValueError(f"workload.phases 必须是非空列表（{p}）")
+    out: list[lg.Phase] = []
+    for i, ph in enumerate(raw):
+        if not isinstance(ph, dict):
+            raise ValueError(f"workload.phases[{i}] 必须是映射（{p}）")
+        unknown = set(ph) - {"start_s", "arrival_rate_rps", "prompt_mix"}
+        if unknown:
+            raise ValueError(f"workload.phases[{i}] 有未知键 {sorted(unknown)}（{p}）")
+        for k in ("start_s", "arrival_rate_rps", "prompt_mix"):
+            if k not in ph:
+                raise ValueError(f"workload.phases[{i}] 缺 {k}（{p}）")
+        out.append(lg.Phase(start_s=float(ph["start_s"]),
+                            rate=float(ph["arrival_rate_rps"]),
+                            prompt_mix=str(ph["prompt_mix"])))
+    # 相位表本身的约束（首相位从 0 起、严格递增、rate>0）交给 build_plan 统一校验，
+    # 但 duration 上界在这里先挡一次：它属于 manifest 自洽性，与 plan 无关。
+    for i, ph in enumerate(out):
+        if ph.start_s <= 0 and i > 0:
+            raise ValueError(f"workload.phases[{i}].start_s 必须 > 0（{p}）")
+        if i and ph.start_s <= out[i - 1].start_s:
+            raise ValueError(f"workload.phases 必须按 start_s 递增（{p}）")
+    if out[0].start_s != 0:
+        raise ValueError(f"workload.phases[0].start_s 必须为 0（{p}）")
+    return out
+
+
+def _parse_config_changes(raw: Any, p: Path) -> list[dict[str, Any]]:
+    """manifest.config_changes → [{at_s, key, value}]。
+
+    只校验形状与允许的键；"这条变更正好就是某类故障的注入"这层意思
+    **不在这个文件里出现**（B.12），只写在 eval/ground_truth/。
+    """
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError(f"config_changes 必须是列表（{p}）")
+    out: list[dict[str, Any]] = []
+    for i, ch in enumerate(raw):
+        if not isinstance(ch, dict):
+            raise ValueError(f"config_changes[{i}] 必须是映射（{p}）")
+        unknown = set(ch) - CONFIG_CHANGE_KEYS
+        if unknown:
+            raise ValueError(f"config_changes[{i}] 有未知键 {sorted(unknown)}（{p}）")
+        for k in ("at_s", "key", "value"):
+            if k not in ch:
+                raise ValueError(f"config_changes[{i}] 缺 {k}（{p}）")
+        if ch["key"] not in CONFIG_CHANGE_ALLOWED:
+            raise ValueError(
+                f"config_changes[{i}].key={ch['key']!r} 不可热改；"
+                f"目前只允许 {sorted(CONFIG_CHANGE_ALLOWED)}。"
+                f"引擎参数（如引擎侧 max_num_seqs）改动必须重启服务，不能伪装成热改"
+                f"（ADR 0005 D-25）（{p}）")
+        out.append({"at_s": float(ch["at_s"]), "key": str(ch["key"]),
+                    "value": ch["value"]})
+    prev = -1.0
+    for i, ch in enumerate(out):
+        if ch["at_s"] <= prev:
+            raise ValueError(f"config_changes 必须按 at_s 严格递增（第 {i} 项）（{p}）")
+        if ch["at_s"] <= 0:
+            raise ValueError(f"config_changes[{i}].at_s 必须 > 0（{p}）")
+        prev = ch["at_s"]
+    return out
 
 
 # ============================================================================
@@ -212,6 +315,37 @@ def check_env(man: Manifest) -> dict[str, Any]:
         problems.append(
             f"manifest.policy={man.policy} 与 {man.service_config} 的 "
             f"policy={cfg_policy} 不一致")
+
+    # ---------------------------------------------------------------- S4 相位
+    # 相位表与 workload 基座是同一个事实的两处写法，必须一致；
+    # 不一致时"这个 run 的到达率是 2.67 还是 4.0"就没有答案了。
+    if man.phases:
+        p0 = man.phases[0]
+        if abs(p0.rate - man.arrival_rate_rps) > 1e-9 or p0.prompt_mix != man.prompt_mix:
+            problems.append(
+                f"workload.phases[0]={{rate={p0.rate}, mix={p0.prompt_mix}}} 与基座 "
+                f"{{arrival_rate_rps={man.arrival_rate_rps}, prompt_mix={man.prompt_mix}}} "
+                f"不一致：同一个 run 的起点只能有一个定义")
+        for i, ph in enumerate(man.phases):
+            if ph.start_s >= man.duration_s:
+                problems.append(
+                    f"workload.phases[{i}].start_s={ph.start_s} ≥ duration_s="
+                    f"{man.duration_s}：该相位一条请求都收不到")
+        # 多相位必须与 config_changes 分开判：换载与换配置是两件事，
+        # 但两者若同时发生在同一秒，故障归因就分不开了（S5 要能拆开）。
+        for ch in man.config_changes:
+            if ch["at_s"] >= man.duration_s:
+                problems.append(
+                    f"config_changes@at_s={ch['at_s']} ≥ duration_s={man.duration_s}："
+                    f"这条变更落在无人观测的尾部")
+            if man.fault_phase_start_s is not None and \
+                    abs(ch["at_s"] - man.fault_phase_start_s) < 1e-9:
+                problems.append(
+                    f"config_changes@at_s={ch['at_s']} 与相位切换同一时刻："
+                    f"换载与换配置叠在一起，事后无法归因到其中一个")
+    if man.config_changes and man.policy == "passthrough":
+        problems.append(
+            "policy=passthrough 没有组批器，config_changes 里的 max_num_seqs 无处生效")
     if problems:
         raise RuntimeError("；".join(problems))
     return {"service_config": cfg, "engine_version": _engine_version()}
@@ -670,7 +804,7 @@ def run_once(man: Manifest, *, db_path: Path, skip_guard: bool = False,
     plan = lg.build_plan(
         seed=man.seed, rate=man.arrival_rate_rps, duration_s=man.duration_s,
         pool=pool, prompt_mix=man.prompt_mix, max_tokens=man.max_tokens,
-        long_ratio=man.long_ratio,
+        long_ratio=man.long_ratio, phases=man.phases,
     )
     print(f"[plan] {len(plan.items)} 条, sha256={plan.sha256()[:16]}…", flush=True)
 
@@ -806,7 +940,7 @@ def replay(man: Manifest) -> int:
     plan = lg.build_plan(
         seed=man.seed, rate=man.arrival_rate_rps, duration_s=man.duration_s,
         pool=pool, prompt_mix=man.prompt_mix, max_tokens=man.max_tokens,
-        long_ratio=man.long_ratio,
+        long_ratio=man.long_ratio, phases=man.phases,
     )
     sha = plan.sha256()
     print(f"plan: {len(plan.items)} 条, sha256={sha}")
@@ -843,7 +977,7 @@ def resummary(man: Manifest, run_id: str, db_path: Path) -> int:
     pool = lg.PromptPool.build(tok, tokenizer_id=cfg.model)
     plan = lg.build_plan(seed=man.seed, rate=man.arrival_rate_rps, duration_s=man.duration_s,
                          pool=pool, prompt_mix=man.prompt_mix, max_tokens=man.max_tokens,
-                         long_ratio=man.long_ratio)
+                         long_ratio=man.long_ratio, phases=man.phases)
 
     out = RESULTS / run_id / "summary.json"
     old = json.loads(out.read_text(encoding="utf-8")) if out.exists() else {}

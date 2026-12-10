@@ -168,6 +168,26 @@ class PlannedRequest:
     max_tokens: int
 
 
+@dataclass(frozen=True)
+class Phase:
+    """一个负载相位（S4）。`start_s` 之后按本相位的 rate / mix 抽样。
+
+    存在的理由是"中途切换"这一类故障：run 前段正常、后段坏掉，
+    才能把"故障发生时刻"变成一个有意义的基准（ADR 0005 D-24）。
+    整段异常没有这个时刻，MTTD 就只能量到规则引擎自己跑得多快。
+
+    **相位是中性概念**：负载器只知道"第 45 秒起换一批参数"，
+    不知道这次换参数是不是一次故障注入（B.12 标签隔离）。
+    """
+    start_s: float
+    rate: float
+    prompt_mix: str
+
+    def to_json(self) -> dict[str, Any]:
+        return {"start_s": self.start_s, "arrival_rate_rps": self.rate,
+                "prompt_mix": self.prompt_mix}
+
+
 @dataclass
 class Plan:
     seed: int
@@ -176,6 +196,7 @@ class Plan:
     prompt_mix: str
     items: list[PlannedRequest]
     pool_json: dict[str, Any] = field(default_factory=dict)
+    phases: list[Phase] = field(default_factory=list)
 
     # ---------------------------------------------------------------- 指纹
     def canonical(self) -> str:
@@ -184,6 +205,10 @@ class Plan:
         只含"计划本身"：序号、到达偏移、prompt 身份与其 token 数、输出上限。
         不含运行时的任何东西（在飞上限、超时、成功与否），
         否则同 seed 两次跑出的 hash 会因为运行时状况不同而不一致。
+
+        **相位不进指纹**：相位的作用是改变后续抽样的 rate 与 mix，其结果已经
+        逐条体现在 items 里（prompt_id 与 offset_ns）。把相位再写一遍等于
+        同一个事实记两处，改一处忘另一处就会对不上（B.8 的同一条理由）。
         """
         lines = [
             f"{it.seq}|{it.offset_ns}|{it.prompt_id}|{it.prompt_tokens}|{it.max_tokens}"
@@ -200,6 +225,7 @@ class Plan:
             "rate_rps": self.rate,
             "duration_s": self.duration_s,
             "prompt_mix": self.prompt_mix,
+            "phases": [p.to_json() for p in self.phases],
             "n_items": len(self.items),
             "plan_sha256": self.sha256(),
             "pool": self.pool_json,
@@ -220,26 +246,37 @@ def build_plan(
     prompt_mix: str = "short",
     max_tokens: int = 64,
     long_ratio: float = 0.5,
+    phases: Sequence[Phase] | None = None,
 ) -> Plan:
     """生成整段到达序列。
 
     抽样顺序固定：每条先抽 prompt（决定长短），再抽到达间隔。
     全部用同一个 `Random(seed)`，且**不消费任何运行时信息**——
     这是"同 seed 序列 hash 一致"的唯一保证方式。
+
+    `phases` 为 None 时退化成单相位（= 本文件在 S3 及之前的行为，逐位不变）。
+    多相位时每个间隔用**当前相位**的 rate 抽样、每条 prompt 用当前相位的 mix 抽，
+    于是"第 45 秒起换参数"这件事被完整地编码进了 items 序列里。
     """
     if rate <= 0:
         raise ValueError("rate 必须 > 0")
     if prompt_mix not in ("short", "mixed", "long"):
         raise ValueError(f"prompt_mix 只能是 short/mixed/long，收到 {prompt_mix!r}")
 
+    if phases is None:
+        phases = [Phase(start_s=0.0, rate=rate, prompt_mix=prompt_mix)]
+    else:
+        phases = list(phases)
+        _validate_phases(phases, duration_s)
+
     rng = random.Random(seed)
     end_ns = int(duration_s * NS_PER_S)
     items: list[PlannedRequest] = []
 
-    def pick() -> PromptSpec:
-        if prompt_mix == "short":
+    def pick(mix: str) -> PromptSpec:
+        if mix == "short":
             return pool.short[rng.randrange(len(pool.short))]
-        if prompt_mix == "long":
+        if mix == "long":
             return pool.long[rng.randrange(len(pool.long))]
         if rng.random() < long_ratio:
             return pool.long[rng.randrange(len(pool.long))]
@@ -247,8 +284,13 @@ def build_plan(
 
     offset = 0
     seq = 0
+    pi = 0
     while offset < end_ns:
-        p = pick()
+        # 相位边界按 offset 推进；offset 单调递增，所以只需一个游标
+        while pi + 1 < len(phases) and offset >= int(phases[pi + 1].start_s * NS_PER_S):
+            pi += 1
+        ph = phases[pi]
+        p = pick(ph.prompt_mix)
         items.append(PlannedRequest(
             seq=seq, offset_ns=offset, prompt_id=p.prompt_id,
             prompt_class=p.prompt_class, prompt_tokens=p.tokens, max_tokens=max_tokens,
@@ -256,10 +298,31 @@ def build_plan(
         seq += 1
         # 泊松：间隔 Exp(rate)。首条固定在 0，不是"先抽间隔再判窗口"
         # （S0 的 bug：短窗口里一条都发不出去）
-        offset += int(rng.expovariate(rate) * NS_PER_S)
+        offset += int(rng.expovariate(ph.rate) * NS_PER_S)
 
     return Plan(seed=seed, rate=rate, duration_s=duration_s, prompt_mix=prompt_mix,
-                items=items, pool_json=pool.to_json())
+                items=items, pool_json=pool.to_json(), phases=list(phases))
+
+
+def _validate_phases(phases: Sequence[Phase], duration_s: float) -> None:
+    """相位表的硬约束。错在这里比错在跑完 90 s 之后便宜得多。"""
+    if not phases:
+        raise ValueError("phases 不能为空；单相位请直接不传 phases")
+    if abs(phases[0].start_s) > 1e-9:
+        raise ValueError(f"相位 0 必须从 0 s 开始，收到 {phases[0].start_s}")
+    prev = -1.0
+    for i, ph in enumerate(phases):
+        if ph.start_s <= prev:
+            raise ValueError(f"phases 必须按 start_s 严格递增：第 {i} 项 {ph.start_s}")
+        if ph.rate <= 0:
+            raise ValueError(f"phase[{i}].rate 必须 > 0，收到 {ph.rate}")
+        if ph.prompt_mix not in ("short", "mixed", "long"):
+            raise ValueError(f"phase[{i}].prompt_mix 非法：{ph.prompt_mix!r}")
+        if ph.start_s >= duration_s:
+            raise ValueError(
+                f"phase[{i}].start_s={ph.start_s} 不在 (0, {duration_s}) 内——"
+                f"这个相位一条请求都收不到")
+        prev = ph.start_s
 
 
 # ============================================================================

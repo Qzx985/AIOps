@@ -55,6 +55,7 @@ test:
 	$(PYTHON) scripts/s1_verify_schema.py
 	$(PYTHON) scripts/s1_verify_writer.py
 	$(PYTHON) scripts/s1_verify_loadgen.py
+	$(PYTHON) scripts/s4_verify_inject.py
 
 # ---------------------------------------------------------------- 清理
 # 只删可重建的东西。观测库和 results/ 是实验记录，删了就没有第二次，
