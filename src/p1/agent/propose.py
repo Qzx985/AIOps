@@ -94,7 +94,8 @@ def _incident(store: Any, incident_id: str) -> Any:
 
 
 def build_proposal(store: Any, ins: instruct.Instruction,
-                   spec: dict[str, Any] | None = None) -> dict[str, Any]:
+                   spec: dict[str, Any] | None = None,
+                   from_value: int | None = None) -> dict[str, Any]:
     """指令 → 提案 dict（三件套 + 执行参数）。拒绝时抛 ProposalRefused。
 
     **证据 run 与执行 run 不是同一个，这是设计而不是将就**：
@@ -155,7 +156,8 @@ def build_proposal(store: Any, ins: instruct.Instruction,
     n_affected = int(ev.get("n_affected") or 0)
     sample_ids = list(ev.get("affected_request_ids") or [])[:3]
 
-    key, to_val, old_val = _action_params(store, run_id, ins, acts)
+    key, to_val, old_val, from_source = _action_params(
+        store, run_id, ins, acts, from_value=from_value)
     # 只标识配置状态，不绑 run：批准发生在执行之前（见 docstring 末三条口径）
     target_version = f"v-{key}-{to_val}"
     window_s = _observe_window_s(spec)
@@ -180,6 +182,7 @@ def build_proposal(store: Any, ins: instruct.Instruction,
             "target_config_version": target_version,
             "observe_window_s": window_s,
             "run_id": run_id,
+            "from_source": from_source,
             "cause": str(cause),
             "baseline_p95_ms": None if base is None else round(float(base), 1),
             "current_p95_ms": round(current, 1),
@@ -232,7 +235,8 @@ def _evidence(inc: Any) -> dict[str, Any]:
 
 
 def _action_params(store: Any, run_id: str, ins: instruct.Instruction,
-                   acts: dict[str, Any]) -> tuple[str, int, int]:
+                   acts: dict[str, Any], *, from_value: int | None = None
+                   ) -> tuple[str, int, int, str]:
     """定 (config_key, 新值, 旧值)。旧值必须来自库里，不许来自指令。
 
     撤销要靠"旧值"回到原状，而"旧值"只可信账本/配置变更流水（B.15）。
@@ -246,6 +250,13 @@ def _action_params(store: Any, run_id: str, ins: instruct.Instruction,
             (run_id, key)).fetchone()
         if row is not None:
             old_val = int(row["new_value"])      # 当前生效值 = 最近一次变更的新值
+            from_source = f"config_changes@{run_id}（最近一次 {key} 变更的新值）"
+        elif from_value is not None:
+            # 证据 run 里没改过这个键（例如 f-arrival 只动了到达率），
+            # 而目标 run 的基座与静态默认不同（a-arrival 基座 10）。
+            # 这时只能由操作者显式给旧值——**必须记来源**，不许静默当成默认值。
+            old_val = int(from_value)
+            from_source = "operator --from（证据 run 无该键变更记录）"
         else:
             # 没有变更记录 = 这次 run 用的是静态服务配置。读它，不猜
             # （静态配置是公开输入，不是标签；读它不违反 B.12）。
@@ -259,12 +270,13 @@ def _action_params(store: Any, run_id: str, ins: instruct.Instruction,
             raise ProposalRefused(
                 f"{key} 当前已经是 {old_val}，改到 {to_val} 等于没改："
                 f"{'已顶到引擎 --max-num-seqs 上限，没有向上余量' if old_val >= 15 else '这不是一次处置'}")
-        return key, to_val, old_val
+        return key, to_val, old_val, from_source
 
     if ins.action_type == "isolate_long":
-        return "isolate_long", int(ins.params.get(
+        return ("isolate_long", int(ins.params.get(
             "long_max_num_seqs",
-            (acts.get("isolate_long") or {}).get("long_max_num_seqs") or 4)), 0
+            (acts.get("isolate_long") or {}).get("long_max_num_seqs") or 4)), 0,
+                "服务当前未隔离（单队列）")
 
     raise ProposalRefused(f"动作 {ins.action_type} 在本阶段没有实现（noop 不该出提案）")
 

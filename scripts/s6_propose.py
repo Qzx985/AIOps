@@ -81,6 +81,8 @@ def main() -> int:
     ap.add_argument("--write", action="store_true")
     ap.add_argument("--actor", default="agent:s6", help="提议人（必须是 agent:*）")
     ap.add_argument("--action-id", help="显式指定 action_id（manifest 的 action_plan 要引用它）")
+    ap.add_argument("--from", dest="from_value", type=int,
+                    help="显式旧值（证据 run 没改过这个键时用；会记录来源）")
     ap.add_argument("--invert-of", help="给某个已存在的动作生成撤销方案（参数取逆）")
     ap.add_argument("--invert-to", help="撤销方案的 action_id（配 --invert-of）")
     ap.add_argument("--json", action="store_true")
@@ -157,7 +159,7 @@ def main() -> int:
             return 2
 
         try:
-            prop = propose.build_proposal(store, ins, spec)
+            prop = propose.build_proposal(store, ins, spec, from_value=args.from_value)
         except propose.ProposalRefused as e:
             print(f"[拒绝提案] {e}")
             return 3
