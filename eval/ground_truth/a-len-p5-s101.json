@@ -1,0 +1,35 @@
+{
+  "run_id": "a-len-p5-s101",
+  "label_version": 1,
+  "fault_class": "a-len",
+  "fault_dim": "workload.prompt_mix",
+  "fault_onset_s": 21.0,
+  "fault_onset_ref": "runs.load_t0_ns + fault_onset_s * 1e9",
+  "window_s": 15.0,
+  "window_mode": "non_overlapping",
+  "seed": 101,
+  "injected": {
+    "phases": [
+      {
+        "start_s": 0.0,
+        "arrival_rate_rps": 2.67,
+        "prompt_mix": "short"
+      },
+      {
+        "start_s": 21.0,
+        "arrival_rate_rps": 2.67,
+        "prompt_mix": "mixed"
+      }
+    ],
+    "config_changes": []
+  },
+  "remediation": {
+    "apply_at_s": 51.0,
+    "undo_at_s": 81.0,
+    "action_type": "isolate_long"
+  },
+  "strength_rule": "第 21 s 起输入从纯短切成长短混合；处置= 第 51 s 起长请求转独立队列",
+  "expected_signal": "故障段 P95 上升 → 处置段回落 → 撤销段回到故障段水平",
+  "readable_by": "只有 eval/ 下程序（AGENT.md B.12）",
+  "created_at": "2026-12-10T17:20:00+08:00"
+}

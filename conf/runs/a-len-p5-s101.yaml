@@ -1,0 +1,75 @@
+# a-len-p5-s101.yaml — S6 处置组（seed=101）
+#
+# 本文件由 scripts/s6_make_manifests.py 生成，参数来自 conf/s6.yaml::timeline/actions。
+# 只声明"第 21 s 换脸、第 51 s 执行某个已批准动作、第 81 s 撤销"，
+# 不写这次变更属于哪类故障 —— 那层信息在 eval/ground_truth/（AGENT.md B.12）。
+# 预注册：必须在跑之前 commit（make run 拒脏 conf）。
+# 一个 run_id 只跑一次，改任何参数 = 新 run_id（AGENT.md B.5）。
+
+run_id: a-len-p5-s101
+policy: fcfs
+seed: 101
+workload:
+  prompt_mix: short
+  arrival_rate_rps: 2.67
+  duration_s: 111
+  max_tokens: 64
+  max_in_flight: 512
+  long_ratio: 0.5
+  discard_start_s: 6
+  phases:
+  - start_s: 0
+    arrival_rate_rps: 2.67
+    prompt_mix: short
+  - start_s: 21
+    arrival_rate_rps: 2.67
+    prompt_mix: mixed
+policy_config:
+  max_wait_ms: 50
+  batch_target: 8
+service_config: conf/service/pinned-kv.yaml
+model_revision: b968826d9c46dd6066d109eabc6255188de91218
+engine: vllm 0.34.0
+action_plan:
+- at_s: 51
+  action_id: 'a-len-p5-s101|apply'
+- at_s: 81
+  action_id: 'a-len-p5-s101|undo'
+  undo_of: 'a-len-p5-s101|apply'
+judgement_spec_version: 2
+notes: 'S6 处置组，seed=101。
+
+  基座：short@2.67 rps / fcfs / batch_target=8 / max_wait=50 / 并发上限 15。
+  第 21 s 起输入从纯短切成长短混合；第 51 s 起长请求转独立队列；第 81 s 起并回单队列。
+  变更与动作的中性调度见 phases / config_changes / action_plan；
+  变更性质不在本文件里记录（AGENT.md B.12）。
+
+  时段：duration 111s，稳态窗扣掉 discard 6s 后 7 个整窗；
+  w0 基线 ｜ w1-w2 故障 ｜ w3-w4 处置 ｜ w5-w6 撤销（conf/s6.yaml::timeline）。
+
+  action_plan 里只写 action_id，改什么只能从账本读；
+  开跑前必须两个 action 都已在账本里 approved（ADR 0007 D-38）。
+
+  ===== 跑前预注册：这一组**只验一件事** =====
+
+  假设：f-len 的尾效应主因是**槽位等待**，不是批内混装。S6 已证隔离把短 prefill
+  从 393 修到 255（生效），却把短排队从 445 推到 1919（反噬），根因是 _collect 里
+  `while free_slots() < need: await _slot_free.wait()` 占住整个主循环。
+  本轮修法（D-42）：空槽>0 且另一侧有活时，按当前空槽截断本批、余下退回 pending 队首。
+
+  与 a-len-p3 的唯一差别是**代码**（同 seed 101、同负载 2.67 rps、同 long_max_num_seqs=4、
+  同 batch_target=8）。par 参数一字未改，这样差异才能归因到修复本身。
+
+  判据（三件同时成立才算"修好"，缺一件都算失败）：
+    ① 短排队（w3-w4 p95）**降到 ≤ 960 ms**（p3 的 1919 减半）；
+       目标位 ≤ 445（= 无隔离的 f-len-s101 水平）。
+    ② 短 prefill（w3-w4 p95）**仍 ≤ 300 ms**（隔离的收益不许被截断破坏；
+       p3 是 255，若恶化到 >300 说明小批把混装又带回来了）。
+    ③ 混装批次 **≤ 8**（p3 是 8，不许回升）。
+  反证条件（出现任一，说明"等槽截断"不是主因）：
+    · 短排队仍 > 1500（改善 < 22%）→ 换方向：槽位分区或独立提交者；
+    · 短 prefill > 350 → 截断把批切得太碎，隔离性被破坏。
+
+  长侧只观测不判：p3 的长排队是 3337、p4 是 6457。截断后长侧会以 1-2 条的小批发车，
+  长排队可能更差（批太小、吞吐掉）也可能更好（不再被短侧堵住），**两个方向都先记着**，
+  不许在看到数之后再决定"哪个算成功"。'
