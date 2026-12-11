@@ -12,7 +12,11 @@ export PYTHONPATH := src
 
 .DEFAULT_GOAL := help
 
-.PHONY: help env serve run replay accept test clean inject diag eval report
+.PHONY: help env serve run replay accept test clean inject diag eval report figs
+
+FAULT ?=
+SEED ?=
+WRITE ?=
 
 help:
 	@echo "make env                       装环境（幂等，逐步硬门禁）"
@@ -20,8 +24,12 @@ help:
 	@echo "make run MANIFEST=conf/runs/x.yaml   起服务 -> warmup -> 发车 -> 落库 -> 停服务"
 	@echo "make replay MANIFEST=conf/runs/x.yaml  只重建序列并比对 hash（不占 GPU）"
 	@echo "make accept [RUN_ID=x]           G1 判据验收（默认最近一次完成的 run）"
-	@echo "make test                      纯 CPU 自检（schema / writer / loadgen）"
-	@echo "make clean                     清理可重建的缓存（不动观测库）"
+	@echo "make test                       纯 CPU 自检（12 个脚本，288 项）"
+	@echo "make inject FAULT=f-len SEED=101 [WRITE=1]  生成注入计划（默认 dry-run）"
+	@echo "make diag [RUN_ID=x] [WRITE=1]  按 15 s 窗跑阈值规则（默认只看不写）"
+	@echo "make eval [PREFIX=a-conc]       holdout 打分（默认 h-*；返回 1 = 分数 FAIL）"
+	@echo "make report                     重画 6 张图 + 导出逐事件表/调查记录"
+	@echo "make clean                      清理可重建的缓存（不动观测库）"
 
 # ---------------------------------------------------------------- 闸门
 # conf/ 有任何未提交或未跟踪改动就不许开跑：
@@ -81,5 +89,21 @@ PREFIX ?=
 eval:
 	$(PYTHON) eval/s7_score.py $(if $(PREFIX),--prefix $(PREFIX),)
 
-inject diag report:
-	@echo "$@ 属于 S4/S5/S7/S8，尚未实现" && exit 1
+# ---------------------------------------------------------------- 注入 / 诊断 / 报告
+# 三个都只是薄封装：真正的实现留在 scripts/ 下，命令里不放逻辑，
+# 免得"make 版"和"直接跑脚本"两条路越走越远。
+# 默认 dry-run / 只看不写：写库与写 conf 必须显式 WRITE=1（AGENT.md B.5/B.15）。
+inject:
+	@test -n "$(FAULT)" || { echo "用法: make inject FAULT={f-arrival|f-len|f-conc} SEED=101 [WRITE=1]"; exit 1; }
+	@test -n "$(SEED)" || { echo "还缺 SEED=，例如 SEED=104"; exit 1; }
+	$(PYTHON) scripts/inject_fault.py --fault $(FAULT) --seed $(SEED) $(if $(WRITE),--write,)
+
+diag:
+	$(PYTHON) scripts/s4_diagnose.py $(if $(RUN_ID),--run-id $(RUN_ID),--baseline) $(if $(WRITE),--write,)
+
+report:
+	$(PYTHON) scripts/s8_figs.py
+	$(PYTHON) scripts/s8_export.py
+
+figs:
+	$(PYTHON) scripts/s8_figs.py

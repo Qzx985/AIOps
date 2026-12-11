@@ -58,3 +58,31 @@ select actor,count(*) from actions where status='approved' group by actor
 | 库计数 | runs 77 ｜ requests 21,430 ｜ batches 13,356 ｜ incidents 181 ｜ diagnoses 30 ｜ actions 125 ｜ config_changes 52 |
 
 > `make test` 的 288 是 12 个脚本的合计，不是单一套件——报告里引用时写"12 个自检脚本合计 288 项"。
+
+---
+
+## C-4　"`freeze..HEAD` 只有文档与 `results/`"这个说法要加限定（2026-12-11）
+
+**交接单原话**（`docs/handoff/S8-handoff.md` §1）：
+
+> **冻结纪律**：`git diff --stat freeze..HEAD` 应当只有文档与 `results/`。
+
+**S8 的实际状态**：整体 diff 是 **30 个文件 / +3603 / −8**，多出两组：
+
+| 多出来的 | 为什么 |
+|---|---|
+| `scripts/s8_figs.py`、`scripts/s8_export.py` | 报告图表与逐事件表的生成脚本（任务书要求"附逐事件结果表"，手抄不可接受） |
+| `Makefile` | 把 `inject / diag / report` 三个 `exit 1` 换成薄封装（G8"一条命令能跑"） |
+
+**正确的判据（S8 起）**：
+
+```
+git diff --stat freeze..HEAD -- src conf     # 必须为空 —— 这才是"代码冻结"的硬不变式
+```
+
+复验结果：**空**。也就是说 `src/p1/` 与 `conf/` 一行未动，跑 holdout 用的就是 `freeze` 那份代码。
+整体 diff 允许出现 `docs/`、`results/`、`scripts/`、`Makefile`——后两者不进实验链路，
+它们是"怎么把结果拿出来"，不是"结果是怎么产生的"。
+
+**为什么不改交接单**：它是 S7 的交付物，按"不改历史"的规则只在这里更正。
+README、总报告 §6.1、附录 C 已按新口径写。
