@@ -128,7 +128,7 @@ conf/              slo*.yaml 阈值、s5/s6 判据、service/ 引擎配置、run
 src/p1/            service · observe · loadgen · diag · agent · metrics
 eval/              ground_truth/（42 份）+ 三个打分器
 scripts/           注入、回放、验收、各阶段自检、图表与导出
-results/<run_id>/  summary.json + known_gaps.json + manifest.sha256（80 组）
+results/<run_id>/  summary.json + known_gaps.json + manifest.sha256（76 组）
 docs/reports/      阶段报告、裁决书、总报告、附录 A/B/C/E
 docs/adr/          0001–0008，每个决策的"为什么"
 ```

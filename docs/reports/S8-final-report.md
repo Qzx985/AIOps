@@ -2,7 +2,7 @@
 
 - 日期：2026-12-11　冻结点 `freeze` = `795faf2`　判据 `conf/s6_v2.yaml`　阈值 `conf/slo_v3.yaml`
 - 复现：`make test`（288/288）｜`make accept RUN_ID=a-conc-s103`（10/10）｜`make eval`（返回 1 = holdout 分数 FAIL，属事实不属故障）
-- 数据来源：`artifacts/obs/p1.db`（原始，只追加）＋`results/<run_id>/summary.json`（80 组冻结快照）＋附录 A–E
+- 数据来源：`artifacts/obs/p1.db`（原始，只追加）＋`results/<run_id>/summary.json`（76 组冻结快照）＋附录 A–E
 
 ---
 
@@ -37,7 +37,7 @@ tag  只到 g5 + freeze   无 g6、无 g7
 | 层 | 位置 | 性质 |
 |---|---|---|
 | 原始记录 | `artifacts/obs/p1.db`，7 表 append-only（requests 21,430 / batches 13,356 / incidents 181 / diagnoses 30 / actions 125 / runs 77） | 唯一事实来源，任何数字可追到行 |
-| 单 run 快照 | `results/<run_id>/`：`summary.json` + `known_gaps.json` + `manifest.sha256`，80 组 | 冻结产物，不改写 |
+| 单 run 快照 | `results/<run_id>/`：`summary.json` + `known_gaps.json` + `manifest.sha256`，**76 组**（`runs` 77 行，`a-conc-s102` 中断无快照） | 冻结产物，不改写 |
 | 解释层 | `docs/reports/`（阶段报告、裁决书）+ `docs/adr/0001–0008` | 只解释，不产生新数字 |
 
 根因标签（`eval/ground_truth/`，42 份）不在这三层里：只被评测程序读，诊断与智能体读不到（附录 B）。
@@ -80,21 +80,55 @@ p99 是 667.7 ms，改 5 s 是 225.1 ms（丢掉的都是快的），改 8 s 不
 
 ---
 
-## 2. 组件与依赖
+## 2. 组件、依赖与接口
+
+### 2.1 依赖关系
 
 请求路径：`loadgen → FastAPI/SSE → 组批器（准入队列 + barrier 提交）→ vLLM AsyncLLM → EngineCore(GPU)`。
 证据路径：`diag/rules → incidents → attrib/rank → diagnoses → agent/{instruct,propose,gate,execute} → actions`。
 
-四个算法入口：`src/p1/service/batcher.py`（FCFS / token 预算 / 隔离长请求，`pause_generation(keep)` 冻调度后整批
-`add_batch`）、`src/p1/diag/rules.py`（15 s 非重叠窗 → incident）、`src/p1/diag/attrib.py` + `rank.py`（12 个 term 打分 →
-首选根因）、`src/p1/agent/judge.py`（判据纯函数，阈值进、结论出，无 I/O）。
+依赖方向是单向的，没有回调：
 
-数据模型 7 表：`runs / requests / batches / config_changes / incidents / diagnoses / actions`，
-只存原始量；`actions` 一行 = 一次状态迁移，只追加。
+| 组件 | 依赖谁 | 依赖什么 |
+|---|---|---|
+| `loadgen` | 只依赖 HTTP | 不需要库、不需要引擎；可对任意兼容服务发车 |
+| 服务 / 组批器 | vLLM AsyncLLM | `add_batch` 与 `pause_generation(mode=keep)` / `resume_generation`；引擎是唯一 GPU 占用者 |
+| `observe` | 无（被动） | 由服务写、诊断读；`schema.sql` 7 表 `runs / requests / batches / config_changes / incidents / diagnoses / actions` |
+| `diag` | 只依赖库 | 不起服务、不占 GPU；`rules` 出 incident，`attrib` 出 diagnoses |
+| `agent` | 只依赖库 + 服务管理口 | 读 `diagnoses` 拟案，`execute` 走 `/admin/*` 热改 |
+| `eval` | 只依赖库 + 真值 | 唯一能读 `eval/ground_truth/` 的一方 |
+
+`actions` 一行 = 一次状态迁移，只追加。所有派生量（ttft、queue_wait、prefill）都不入库，读时由原始纳秒算。
 
 ![图 1 组件与依赖](../figs/fig1_system.png)
 
 *图 1　实线为请求路径，虚线为证据路径。`eval/ground_truth/` 只被评测程序读，诊断与智能体读不到。*
+
+### 2.2 算法与工具接口
+
+| 接口 | 输入 | 输出 / 副作用 |
+|---|---|---|
+| `GET /healthz` | — | 存活与就绪状态 |
+| `GET /info` | — | 引擎**生效**配置（`max_num_seqs`、KV 池、`model_revision`）；`summary.batch_target` 的权威来源 |
+| `POST /generate` | `{prompt, max_tokens=64, temperature=0, request_id}` | SSE：若干 `delta` + 一条 `done`，`done` 带五个原始纳秒、`output_tokens`、`batch_id`、`engine_metrics_s` |
+| `POST /admin/limit` | `{max_num_seqs}` | 改组批器上限，回 `{old, new, applied_ns}`；**默认关闭**，需服务以 `--admin-limit` 启动 |
+| `POST /admin/isolate` | `{on, long_max_num_seqs?}` | 开关长请求隔离；改的是调度路径不是容量，与 limit 共用一个总开关 |
+| `batcher.set_max_num_seqs(v, batch_target=)` | 并发上限 | 两条硬约束：`v ≥ 1`、`v ≥ batch_target`；违反即 `ValueError` |
+| `batcher.set_isolate_long(on, long_max)` | 布尔 + 可选上限 | 单循环内按类交替取队列（**不引入第二个提交者**，barrier 原子性由结构保证） |
+| `judge.judge_run(spec, base_p95, fault_p95, after_p95, breach_after, undo_p95, breach_undo)` | 阈值 + 四段 p95 + 越线窗数 | `{verdict, fail_mode, fault_valid, effect, undo}`；纯函数，无 I/O，先证故障再谈效果最后撤销 |
+| `agent.gate` | 账本当前状态 | 非 `approved` 直接拒跑；`primary_cause` 为 NULL 不生成提案 |
+| `make run / replay / accept / eval / inject / diag / report` | manifest 或 run_id | 见 `README.md`；`inject`/`diag` 默认 dry-run，`WRITE=1` 才落盘落库 |
+
+### 2.3 三份程序的数据可见性
+
+| 程序 | 能读 | 不能读 |
+|---|---|---|
+| 故障注入 `scripts/inject_fault.py` | 类别 → "相位/配置变更" 的翻译表 | —（它是唯一能同时看到两边的程序，也是唯一写标签的） |
+| 诊断 `src/p1/diag/*` + 智能体 `src/p1/agent/*` | `requests`、`batches`、`config_changes`、`incidents`、`diagnoses`、`runs` 的 6 列 | manifest 的 `phases`（`start_s` 就是 onset）、`eval/ground_truth/`、`run_id` 前缀用于分支 |
+| 评测 `eval/*.py` | 全库 + 真值 | —（只读：三个打分器都没有 `--write`） |
+
+`config_changes` 表对诊断可见（真实运维里改配置本来就看得见），而"这次改动属于哪类故障"只写在
+`eval/ground_truth/`——把"发生了什么"与"这是哪类故障"分开存。强制手段与残余泄漏见附录 B。
 
 ---
 
@@ -106,9 +140,32 @@ p99 是 667.7 ms，改 5 s 是 225.1 ms（丢掉的都是快的），改 8 s 不
 输入长度：短档 **202 tok**、长档 **1,010–1,212 tok**；任务书建议"短 128 / 长 1,024 起步"，
 长档贴合，短档比建议值长 58%——这是偏差，不是照做。
 
-### 3.2 十二组主实验
+### 3.2 十二组主实验：同一测试集，只换调度策略
 
-2 负载组成 × 2 策略 × 3 到达率，各 90 s、seed 101、100% success、零拒绝零超时。
+**同一个测试集的含义**：每组都用同一份 manifest 模板、同一 seed（101）、同一 90 s 时长，
+**唯一变量是 `policy`**（`fcfs` / `budget`）。请求序列由 seed 决定，因此两版策略面对的是**逐条相同**的到达序列，
+可以直接对比。三类到达率各跑一遍，共 2 负载 × 2 策略 × 3 档 = 12 组；另补测 3.4 rps 两臂。
+
+| 负载 | 到达率 | 策略 | 提交 | 成功 | 短请求 n | 短 P95 | 短 prefill P95 | 批大小均值 | 批内 token P95 |
+|---|---|---|---|---|---|---|---|---|---|
+| mixed | 1.2 | fcfs | 107 | 107 | 48 | 375 | 202 | 1.06 | 1,212 |
+| mixed | 1.2 | budget | 107 | 107 | 48 | 404 | 269 | 1.06 | 1,212 |
+| mixed | 2.67 | fcfs | 242 | 242 | 120 | 1,682 | 359 | 1.29 | 2,126 |
+| mixed | 2.67 | budget | 242 | 242 | 120 | 1,658 | 382 | 1.23 | 1,414 |
+| mixed | 3.0 | fcfs | 266 | 266 | 132 | **2,204** | **670** | 1.41 | 2,386 |
+| mixed | 3.0 | budget | 266 | 266 | 132 | **1,768** | **425** | 1.30 | 1,414 |
+| mixed | 3.4 | fcfs | 301 | 301 | 153 | 6,052 | 1,287 | 1.80 | 4,092 |
+| mixed | 3.4 | budget | 301 | 301 | 153 | 2,055 | 431 | 1.48 | 1,616 |
+| short | 1.2 | fcfs | 105 | 105 | 82 | 263 | 121 | 1.07 | 404 |
+| short | 1.2 | budget | 105 | 105 | 82 | 257 | 121 | 1.07 | 404 |
+| short | 2.67 | fcfs | 236 | 236 | 213 | 213 | 122 | 1.13 | 404 |
+| short | 2.67 | budget | 236 | 236 | 213 | 228 | 134 | 1.13 | 404 |
+| short | 3.0 | fcfs | 271 | 271 | 248 | 215 | 123 | 1.17 | 404 |
+| short | 3.0 | budget | 271 | 271 | 248 | 216 | 123 | 1.16 | 404 |
+
+读法三条：①**短档两策略几乎重合**（213–263 ms），改进方法只在长短混装时才起作用；
+②**12 组全部 100% success、零拒绝零超时**，所以成功率和每秒完成数这两列没有区分力（缺口 5）；
+③3.4 rps 两臂是补测、预注册排除，只作定性。
 
 ![图 2 到达率—P95 TTFT](../figs/fig2_turning_point.png)
 
@@ -164,11 +221,36 @@ v3 把阈值抬到 350（正常整窗最大 274，+28%），`f-arrival.to` 改 6
 **误报不是 0**：`service.queue_wait>200` 实测 **1/18 = 5.6%**——`f-len-s102` 的 w0，观测 202.3 ms，
 落在 onset 前 24 s。`short.ttft>350` 是 0/18，但窗内最大 **346.1**，余量只剩 **+1%**。
 
-### 4.3 事件合并
+### 4.3 逐事件结果表（9 组正式故障，19 个事件）
 
-9 组共 **45 条告警 → 19 个事件**（26 条 `merged_into`）。`f-len-s102` 的三段里，w0 的误报独立成事件，
+9 组共 **45 条告警 → 19 个事件头行**（26 条 `merged_into`）。`f-len-s102` 的三段里，w0 的误报独立成事件，
 没被并进真事件——合并只认窗口相邻。证据里 **1,366 个 `request_id` 全部 join 回 `requests`**；
 窗口倒挂、检测早于窗末、合并指向异常，三项均为 0。
+
+| run | 窗末 s | 规则 | 观测 / 阈值 | 首选根因 | 真值类 | 判 |
+|---|---|---|---|---|---|---|
+| `f-arrival-s101` | 51 | queue_wait | 1,398 / 200 | arrival_surge | f-arrival | ✓ |
+| `f-arrival-s101` | 51 | short.ttft | 1,674 / 350 | arrival_surge | f-arrival | ✓ |
+| `f-arrival-s102` | 66 | queue_wait | 1,336 / 200 | arrival_surge | f-arrival | ✓ |
+| `f-arrival-s102` | 66 | short.ttft | 1,700 / 350 | arrival_surge | f-arrival | ✓ |
+| `f-arrival-s103` | 51 | queue_wait | 2,254 / 200 | arrival_surge | f-arrival | ✓ |
+| `f-arrival-s103` | 51 | short.ttft | 2,505 / 350 | arrival_surge | f-arrival | ✓ |
+| `f-conc-s101` | 51 | queue_wait | 315 / 200 | concurrency_limit_drop | f-conc | ✓ |
+| `f-conc-s101` | 51 | short.ttft | 397 / 350 | concurrency_limit_drop | f-conc | ✓ |
+| `f-conc-s102` | 81 | queue_wait | 434 / 200 | — | f-conc | ✗ 根因空 |
+| `f-conc-s102` | 81 | short.ttft | 516 / 350 | — | f-conc | ✗ 根因空 |
+| `f-conc-s103` | 51 | queue_wait | 1,375 / 200 | concurrency_limit_drop | f-conc | ✓ |
+| `f-conc-s103` | 51 | short.ttft | 1,628 / 350 | concurrency_limit_drop | f-conc | ✓ |
+| `f-len-s101` | 51 | queue_wait | 441 / 200 | input_length_shift | f-len | ✓ |
+| `f-len-s101` | 51 | short.ttft | 529 / 350 | input_length_shift | f-len | ✓ |
+| `f-len-s102` | 21 | queue_wait | 202 / 200 | — | f-len | 误报（onset 前 24 s） |
+| `f-len-s102` | 51 | short.ttft | 416 / 350 | input_length_shift | f-len | ✓ |
+| `f-len-s102` | 66 | queue_wait | 1,200 / 200 | input_length_shift | f-len | ✓ |
+| `f-len-s103` | 51 | queue_wait | 379 / 200 | input_length_shift | f-len | ✓ |
+| `f-len-s103` | 66 | short.ttft | 386 / 350 | input_length_shift | f-len | ✓ |
+
+合计：**判对 16 / 18**（分母 = onset 后的行）；2 行根因为空（`f-conc-s102`），1 行是 onset 前的误报
+（计入误报 1/18，不进正确率分母）。全库 181 行事件、30 条诊断与 125 行账本见附录 A。
 
 ### 4.4 归因准确率
 
@@ -179,17 +261,49 @@ v3 把阈值抬到 350（正常整窗最大 274，+28%），`f-arrival.to` 改 6
 45 s 那次下调距 w4 已 21 s，主证据过期，最高分只剩 **0.20**（三个原因并列），判"证据不足"。
 这是规则的结构性弱点（把"配置下调"当事件而非状态），不是实现缺陷；回看窗写在 `conf/s5.yaml` 里，未事后修改。
 
-### 4.5 误诊案例：再查哪一项就能分开
+### 4.5 一个事件的完整调查记录：判断错误的那一次
 
-| 已有的证据 | 能说明 |
-|---|---|
-| w4 两条规则同时越线（`queue_wait` 434.0 ms / `ttft` 516.1 ms） | 尾部确实坏了，事件判对 |
-| `config_changes` 里有 45 s 的 `max_num_seqs 15→8` | 系统里确实发生过降上限 |
-| ranked 前三并列 0.20（`arrival_surge` / `concurrency_limit_drop` / `batch_tail_effect`） | 三项都只有弱证据，分不开 |
-| `config_flat=True` | **错的来源**：窗口内没变化 → 判"配置没动"，可是 21 s 前刚动过 |
+选 `f-conc-s102` 的 w4——事件是真的，根因是空的。这就是"现有记录不足以判定原因"的那个实验。
 
-再查一项就能分开：把 `config_lowered_recent` 从"15 s 内是否下调"改成**读取当前生效配置值**。
-`queue_wait` 434 ms 配 8 槽、基线 15 槽，一比即可让 `concurrency_limit_drop` 直接胜出。
+**① 原始输入**
+
+- manifest：`conf/runs/f-conc-s102.yaml`，sha256 `1265c6a1…`，git `fc4cc822`，git_dirty=0
+- 负载：short、2.67 rps、90 s、`max_wait_ms=50`、`batch_target=8`；判据 v2
+- 真值（只在 `eval/ground_truth/f-conc-s102.json`）：`fault_class=f-conc`、`fault_onset_s=45.0`
+- 诊断实际能看到的：`runs` 的 6 列（`policy=fcfs / seed=102 / prompt_mix=short / arrival_rate_rps=2.67`
+  等）与请求、批次、配置变更三张表——**看不到 `phases`，也看不到上面那行真值**
+
+**② 工具查询**（只读 SQL，完整语句与返回见附录 E 案例 1）
+
+```sql
+select count(*) n, sum(status='success') ok, sum(status='timeout') tmo
+  from requests where run_id='f-conc-s102';                    -- n=231, ok=231, tmo=0
+select incident_id, rule_name, window_end_ns, observed_value, threshold
+  from incidents where run_id='f-conc-s102' order by window_end_ns;
+```
+
+返回：只有 w004（窗末 81 s）两条——`queue_wait 434.0 / 200`、`ttft 516.1 / 350`；231 条请求零失败。
+
+**③ 支持判断的记录**
+
+| 证据 | 内容 | 能说明什么 |
+|---|---|---|
+| 两条规则同窗越线 | 434.0 ms / 516.1 ms，受影响 8 + 4 条请求 | 尾部确实坏了，**事件判对** |
+| `config_changes` | 45 s 有 `max_num_seqs 15→8` | 系统里确实发生过降上限 |
+| ranked 前三 | `arrival_surge` / `concurrency_limit_drop` / `batch_tail_effect` 并列 **0.20** | 三项都只有弱证据，分不开 |
+| `config_flat=True` | 窗口内配置没变化 | **错的来源**：判"配置没动"，可 21 s 前刚动过 |
+
+**④ 执行的操作**
+
+无。`f-conc-s102` 不在处置组，账本里没有它的行——S6 的处置全部跑在 `a-*` 上。
+
+**⑤ 最终状态**
+
+事件成立，归因给不出首选根因（`primary_cause` 为空），计入 §4.4 那两个错。
+
+**再查哪一项就能分开**：把 `config_lowered_recent` 从"15 s 内是否下调"改成**读取当前生效配置值**。
+`queue_wait` 434 ms 发生在 8 槽下、而基线是 15 槽，一比即可让 `concurrency_limit_drop` 直接胜出。
+这个改动会重写判据，因此只作为 v3 的输入，不在本轮实施。
 
 ### 4.6 混叠对照：没对上，原因是噪声大于容差
 
@@ -251,6 +365,11 @@ arrival 类撤销相对故障段回归 29.8% / 36.8% > 25%，但同一批数据�
 即跑 holdout 用的就是冻结那份代码；整体 diff 只多出文档、`results/`、报告脚本与 `Makefile`，都不在实验链路上。
 
 ### 6.2 四组结果
+
+**开发 / 最终测试的划分**：77 组里 **73 组是开发数据**（`runs.git_commit` 是 `freeze` 的祖先），
+**4 组是最终测试**（跑在 freeze 之后）。库内 seed 只有 101×60 / 102×7 / 103×6 / **901×4**，
+901 首次使用就是这四组；101 从 S1 用到 S6，103 是 S6 四条正结果之一，都不能当最终测试。
+逐组清单与判定方式见附录 C。
 
 | run | 基线 | 故障 | 处置 | 撤销 | 结论 | 挂在哪 |
 |---|---|---|---|---|---|---|

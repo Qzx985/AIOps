@@ -86,3 +86,23 @@ git diff --stat freeze..HEAD -- src conf     # 必须为空 —— 这才是"代
 
 **为什么不改交接单**：它是 S7 的交付物，按"不改历史"的规则只在这里更正。
 README、总报告 §6.1、附录 C 已按新口径写。
+
+---
+
+## C-5　`results/` 不是 80 组，是 76 组（2026-12-11）
+
+**错在哪**：C-3 与总报告早期版本写"`results/` 80 组"。这个数来自 `ls results | wc -l`，
+而那个目录里除了 run 子目录还有 4 个 S3 阶段的汇总文件（`s3_curves.html`、`s3_g3.json`、
+`s3_gpu_align.json`、`s3_table.csv`）。
+
+**正确计数**：
+
+| 量 | 值 | 核对方式 |
+|---|---|---|
+| `results/` 的 run 子目录 | **76** | `ls -d results/*/ \| wc -l` |
+| `runs` 表行数 | **77** | `select count(*) from runs` |
+| 差的那 1 个 | `a-conc-s102` | 81 s 时 requests 未落库、run 中断，没有快照（S6 阶段报告 §3 有记录） |
+
+`results/` 根目录下的 4 个文件是 S3 的曲线与对齐产物，不属于任何 run。
+
+已同步修正：总报告抬头与 §0.4、`README.md` 目录说明。
