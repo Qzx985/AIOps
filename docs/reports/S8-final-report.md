@@ -7,7 +7,8 @@
 - 分支：`s8`（从 `main` = `bf01ef4` 切出）｜冻结点 `freeze` = `795faf2`
 - 判据版本：`conf/s6_v2.yaml`（v2，`applies_to: new_runs_only`）｜告警阈值 `conf/slo_v3.yaml`
 - 复现：`make test`（288/288）、`make accept RUN_ID=a-conc-s103`（10/10）、`make eval`（默认 holdout，返回 1 —— 这是事实，不是故障）
-- 篇幅预算：**正文 ≈ 6,500 字 + 4 图 + 4 表**；逐事件表、调查记录、字段权限表放附录文件，不进正文
+- 篇幅预算：**正文 ≈ 6,500 字 + 6 图 + 4 表**；逐事件表、调查记录、字段权限表放附录文件，不进正文
+- 图表与表格都**由脚本生成**，不手抄：`scripts/s8_figs.py`（6 张 PNG → `docs/figs/`）、`scripts/s8_export.py`（附录 A/E → `docs/reports/`）
 
 ---
 
@@ -76,6 +77,11 @@ tag  只到 g5 + freeze   无 g6、无 g7
 **定位**：一张图 + 一张表说清"谁依赖谁、数据从哪来到哪去"，不写实现细节。
 
 - 2.1 组件与依赖方向（图 1）：`loadgen → FastAPI/SSE → batcher（准入队列 + barrier 提交）→ vLLM AsyncLLM → EngineCore(GPU)`；旁路 `diag/rules → incidents → attrib/rank → diagnoses → agent/{instruct,propose,gate,execute} → actions`
+
+![图 1 组件与依赖](../figs/fig1_system.png)
+
+*图 1　实线是请求路径，虚线是证据路径。真值（`eval/ground_truth/`）只被 `eval/` 下的评测程序读，诊断与智能体读不到——这是 B.12 的可执行版本，`scripts/s4_verify_inject.py` 有负向断言守着。*
+
 - 2.2 四个算法入口（源码位置）：FCFS 组批 / token 预算组批 / 三类规则诊断 + 归因打分 / 判据纯函数 `agent/judge.py`
 - 2.3 数据模型 7 表与"只存原始量、不建派生列"的口径（B.8）；`actions` 一行 = 一次状态迁移（B.15）
 - 2.4 各程序可读字段表 → **附录 B**（注入程序能读什么 / 诊断程序不能读什么 / 评测程序独占什么）
@@ -88,12 +94,30 @@ tag  只到 g5 + freeze   无 g6、无 g7
 **定位**：回答题目一的必做实验 1——"谁先上卡"这件事值多少毫秒。
 
 - 3.1 容量标定：真实容量 ≈ 5.5–5.9 rps（不是 S0 估的 9.4）；定档 1.2 / 2.67 / 3.0
-- 3.2 12 组主实验（2 负载 × 2 策略 × 3 到达率）+ 补测 3.4 rps 两臂；"到达率—P95 TTFT"曲线（图 2）、吞吐/显存
+- 3.1.1 **输入长度的偏差要写出来**：短档 **202 tok**、长档 **1,010–1,212 tok**。任务书建议"短 128 / 长 1,024 起步"——长档贴合，短档比建议值长 58%。两者都在任务书给的数量级内，但这是**偏差不是照做**，不许写成"按建议设置"
+- 3.2 12 组主实验（2 负载 × 2 策略 × 3 到达率）+ 补测 3.4 rps 两臂；"到达率—P95 TTFT"曲线（图 2）
+
+![图 2 到达率—P95 TTFT](../figs/fig2_turning_point.png)
+
+*图 2　短档三点全在 210–265 ms（封顶），混合档在 3.0 rps 分开：fcfs 2,204 vs budget 1,768。混合档 1.2 rps 就已 375 ms —— 长请求的 prefill 挡短请求，与到达率无关。*
+
+- 3.2.1 **填充的替换口径**：任务书要求"计算批次中填充 Token 的比例；若引擎已消除填充，改看实际处理 Token 和等待时间"。vLLM 用 paged attention，**批内没有填充**，所以本项目走后者：报批内 `sum_prompt_tokens` 与 `queue_wait`（图 3）。这句话必须写出来，否则读的人会以为漏了一项
 - 3.3 G3 判定点：3.0 rps / mixed / short，fcfs **2,204** vs budget **1,768**（+24.7%，CI 不重叠）；机制 = fcfs 偶发大批 → prefill p95 670 vs 425 ms
-- 3.4 必须同句写的三条弱点：12 组都没饱和（吞吐=到达率）；`batch_target` 基本没咬住（批 1.06–1.41）；pilot 与正式跑 p95 差 57%（run 间方差）
+
+![图 3 批内 token 与 prefill](../figs/fig3_batch_prefill.png)
+
+*图 3　fcfs 按条数装批（`batch_target=8`），2.67 rps 起批内 token 就连着越过 2,048 的预算；budget 版把它压回 1,414–1,616。左边三根越线的柱子，就是右边多出来的 prefill。*
+
+- 3.4 吞吐与按时完成：**吞吐不是瓶颈**。12 组全部 100% success、零拒绝零超时，每秒输出 token 数贴着"到达率 × 64"（3.0 rps → 192 tok/s）。真正塌下去的是"按时"：同为 3.0 rps，短档 **247/248 = 99.6%**（2.91 条/秒）满足 TTFT ≤ 250 ms，混合档只有 **58/251 = 23.1%**（0.68 条/秒），3.4 rps 的混合档掉到 **11.6%**（图 6）。任务书要求的"预先规定短请求时延目标、报告单位时间内成功且按时完成的请求数"就是这两个数
+
+![图 6 按时完成数与输出 token 数](../figs/fig6_throughput.png)
+
+*图 6　左：按时（TTFT ≤ 250 ms）完成速率；右：全部成功请求的输出 token 速率。右图四组重合，说明差别不在"干得多快"，在"有多少按时"。*
+
+- 3.5 必须同句写的三条弱点：12 组都没饱和（吞吐=到达率）；`batch_target` 基本没咬住（批 1.06–1.41）；pilot 与正式跑 p95 差 57%（run 间方差）
 
 **证据**：`results/m-*/`、`scripts/s3_curves.py`、`docs/reports/S3-stage-report.md`
-**长度**：1.5 页（含图 2）
+**长度**：3 页（含图 2 / 3 / 6）
 
 ## 4. 诊断：从固定阈值到带负载的归因（G4 / G5）
 
@@ -118,6 +142,11 @@ tag  只到 g5 + freeze   无 g6、无 g7
 - 5.3 判据一 FAIL 的真因：**不是处置不稳，是分母不稳**——故障段跨 run 差 2.3 倍，同一 run 相邻窗差 47%~89%
 - 5.4 判据二 FAIL 的真因：**失败的是判据，不是撤销**——arrival 类撤销在事件层面 4/4 成立；v1 的第二条"撤销后不再新发 incident"与 D-37 自相矛盾
 - 5.5 实现形态错误：`isolate_long` 分流生效（混装批 16→8）但效果为负；**同配置只换 seed 两次跑差 2.1×**（1026 / 2217 / 2141）→ 按事先写死的规则，两条单 run 结论当场作废
+
+![图 4 同类别处置段 P95 的散布](../figs/fig4_variance.png)
+
+*图 4　同一个 `isolate_long` 动作、同一类别，处置段 P95 从 675.9 到 2,216.9（3.3×）。绿带是 v2 的效果容差（基线 ±15%）——比噪声窄得多，所以这类数据只能判"作废"，不能判"有效/无效"。*
+
 - 5.6 因此：**G6 ❌，不打 `g6`**。tag 会被读成"这关过了"
 
 **证据**：`docs/reports/S6-gate-verdict.md`、`S6-v2-stage-report.md` §5、`conf/s6.yaml` vs `conf/s6_v2.yaml`、`actions` 表
@@ -129,6 +158,11 @@ tag  只到 g5 + freeze   无 g6、无 g7
 
 - 6.1 冻结三件套：判据 / 代码 / 名单一起冻在 `795faf2`；`git diff --stat freeze..HEAD` 只有文档与 `results/`（S8 已复验）
 - 6.2 holdout 4 组（表 4）：`h-conc` 过、`h-normal` 过（**全项目第一次验证"规则不误报"**）、`h-arrival` FAIL 24.8%、`h-len` FAIL 199.5%
+
+![图 5 holdout 四组](../figs/fig5_holdout.png)
+
+*图 5　分母 4，过 2。四组的 `fault_valid` 与 `undo` 全部成立——挂的两组都只挂在 `effect` 一条。`h-len` 的 675.9 是历次 len 跑里最低的一次。*
+
 - 6.3 `h-len` 挂得"不公平"：675.9 是四次 len 跑里最低（2141 / 2217 / 1026 / **675.9**）；"回到基线 ±15%"对 len 可能天生不可达（隔离压得掉 prefill，压不掉排队）
 - 6.4 `h-arrival` 挂得"说不清"：同动作同负载，前两次 230.6 / 231.2，这次 279.1，差 21%；N=1 分不清"动作不够"还是"方差"
 - 6.5 **为什么不重跑**：看到结果改判据 = 这一关作废；两条解释里只有"阈值贴噪声"能撑起 v3，而它恰恰证据不足
@@ -156,13 +190,13 @@ tag  只到 g5 + freeze   无 g6、无 g7
 
 ## 8. 附录索引与分工
 
-| 附录 | 文件 | 内容 | 状态 |
+| 附录 | 文件 | 内容 | 生成方式 / 状态 |
 |---|---|---|---|
-| A | `docs/reports/S8-incident-table.md` + `artifacts/tables/incidents.csv` | **逐事件结果表**（181 行事件 / 30 条诊断 / 处置与最终状态） | 待出 |
+| A | `docs/reports/S8-incident-table.md` + `docs/tables/s8_incidents.csv`、`s8_actions.csv` | **逐事件结果表**（181 行事件 / 30 条诊断）+ 处置账本 125 行 | `scripts/s8_export.py`　**已出** |
 | B | `docs/reports/S8-field-access.md` | 注入 / 诊断 / 评测三程序各能读哪些字段 | 待出 |
 | C | `docs/reports/S8-dataset-split.md` | 开发集 vs holdout 划分（seed 901；101–104 为何全部排除） | 待出 |
-| D | `artifacts/figs/*.png` + `scripts/s8_figs.py` | 图表终稿 4 张 | 待出 |
-| E | `docs/reports/S8-investigation-log.md` | **完整调查记录**（原始输入 / 工具查询 / 证据 / 操作 / 最终状态） | 待出 |
+| D | `docs/figs/fig1–fig6.png` | 图表终稿 6 张（本文已全部嵌入） | `scripts/s8_figs.py`　**已出** |
+| E | `docs/reports/S8-investigation-log.md` | **完整调查记录**（原始输入 / 工具查询 / 证据 / 操作 / 最终状态，3 个案例） | `scripts/s8_export.py`　**已出** |
 | F | `README.md` | 环境、启动、注入、回放、评测、清理 | 待写 |
 | G | 本文件 §8.1 | 个人分工 | 待填 |
 
