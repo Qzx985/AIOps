@@ -229,7 +229,7 @@ def main() -> int:
         print(json.dumps(out, ensure_ascii=False, indent=1))
         return 0 if out["verdict"] == PASS else (1 if out["verdict"] == FAIL else 2)
 
-    print(f"S10 {args.set_name.upper()}（conf/s10.yaml v3）")
+    print(f"S10 {args.set_name.upper()}（conf/s10_v2.yaml v{spec.get('version')}）")
     print(f"{'run':<20s} {'class':<10s} {'seed':>4s} {'action':<18s} "
           f"{'effect':<8s} {'after':>8s} {'undo':<6s} {'verdict':<12s}")
     for r in rows:

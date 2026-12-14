@@ -190,6 +190,11 @@ def observe(store: Any, action_id: str, run_id: str, *, actor: str = "agent:s6",
     账本里已有的 observed 行是按 v1 判的，改默认会让"重放一条旧动作"得到不同结论。
     传 2 走 `_observe_v2()`，判据来自 `conf/s6_v2.yaml`，并把 `spec_version` 写进账本。
     """
+    if int(spec_version) >= 4:
+        from p1.agent import propose  # noqa: PLC0415
+
+        return _observe_v3(store, action_id, run_id, actor=actor,
+                           spec=propose.load_spec(version=int(spec_version)))
     if int(spec_version) >= 3:
         from p1.agent import propose  # noqa: PLC0415
 
@@ -401,7 +406,7 @@ def _observe_v3(store: Any, action_id: str, run_id: str, *,
 
     result = {
         "run_id": run_id,
-        "spec_version": 3,
+        "spec_version": int(spec.get("version", 3)),
         "action_type": action_type,
         "judged_action_type": judged_type,
         "watch_segment": watch_key,

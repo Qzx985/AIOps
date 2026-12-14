@@ -1,0 +1,891 @@
+{
+ "set": "g7",
+ "spec_version": 4,
+ "verdict": "not_measured",
+ "rows": [
+  {
+   "run_id": "h-conc-s915",
+   "kind": "remediation",
+   "fault_class": "a-conc",
+   "seed": 915,
+   "action_type": "restore_config",
+   "p95_ttft_ms": {
+    "baseline": 268.3,
+    "fault": 1012.1,
+    "after": 239.8,
+    "undo": 1271.0
+   },
+   "p95_prefill_ms": {
+    "baseline": 137.3,
+    "fault": 248.8,
+    "after": 143.9,
+    "undo": 273.1
+   },
+   "n": {
+    "baseline": 39,
+    "fault": 68,
+    "after": 89,
+    "undo": 38
+   },
+   "breach_windows": {
+    "baseline": 0,
+    "fault": 1,
+    "after": 0,
+    "undo": 2
+   },
+   "verdict": "pass",
+   "fail_mode": null,
+   "effect_metric": "short.ttft_ms.p95",
+   "effect_p95_after": 239.8,
+   "effect_offset_pct": -10.6,
+   "effect_target_ms": null,
+   "effect_verdict": "pass",
+   "undo_verdict": "pass",
+   "reason": null,
+   "judgement": {
+    "spec_version": 3,
+    "verdict": "pass",
+    "fail_mode": null,
+    "fault_valid": {
+     "verdict": "pass",
+     "p95_fault_ms": 1012.1,
+     "p95_base_ms": 268.3,
+     "threshold_ms": 402.5,
+     "governing": "rel_floor",
+     "margin_x": 2.51,
+     "ratio_to_base": 3.77
+    },
+    "effect": {
+     "action_type": "restore_config",
+     "metric": "short.ttft_ms.p95",
+     "mode": "rel_baseline",
+     "tolerance_pct": 15.0,
+     "target_ms": null,
+     "p95_after_ms": 239.8,
+     "p95_base_ms": 268.3,
+     "offset_pct": -10.6,
+     "p95_ok": true,
+     "direction": "one_sided_not_worse",
+     "breach_windows_after": 0,
+     "event_ok": null,
+     "verdict": "pass"
+    },
+    "undo": {
+     "undo_min_ratio_after": 0.9,
+     "p95_undo_ms": 1271.0,
+     "p95_after_ms": 239.8,
+     "p95_base_ms": 268.3,
+     "threshold_ms": 215.8,
+     "ratio_to_base": 4.74,
+     "ratio_to_after": 5.3,
+     "p95_ok": true,
+     "confirmed": true,
+     "breach_windows_undo": 2,
+     "event_gate": "report_only",
+     "verdict": "pass"
+    }
+   },
+   "mechanism": {
+    "short_queue_p95_ms": 139.4,
+    "short_prefill_p95_ms": 143.9,
+    "short_ttft_p95_ms": 239.8,
+    "n_short": 89,
+    "note": "机制观察，只报不判；len 的 TTFT 不冒充恢复"
+   }
+  },
+  {
+   "run_id": "h-conc-s916",
+   "kind": "remediation",
+   "fault_class": "a-conc",
+   "seed": 916,
+   "action_type": "restore_config",
+   "p95_ttft_ms": {
+    "baseline": 217.1,
+    "fault": 263.7,
+    "after": 227.4,
+    "undo": 492.7
+   },
+   "p95_prefill_ms": {
+    "baseline": 136.3,
+    "fault": 135.9,
+    "after": 137.4,
+    "undo": 135.0
+   },
+   "n": {
+    "baseline": 41,
+    "fault": 71,
+    "after": 81,
+    "undo": 33
+   },
+   "breach_windows": {
+    "baseline": 0,
+    "fault": 0,
+    "after": 0,
+    "undo": 2
+   },
+   "verdict": "not_measured",
+   "fail_mode": "no_fault",
+   "effect_metric": "short.ttft_ms.p95",
+   "effect_p95_after": 227.4,
+   "effect_offset_pct": 4.8,
+   "effect_target_ms": null,
+   "effect_verdict": "not_measured",
+   "undo_verdict": "not_measured",
+   "reason": "故障段 263.7 ms 未过 350.0 ms（倍数 1.21）",
+   "judgement": {
+    "spec_version": 3,
+    "verdict": "not_measured",
+    "fail_mode": "no_fault",
+    "fault_valid": {
+     "verdict": "fail",
+     "p95_fault_ms": 263.7,
+     "p95_base_ms": 217.1,
+     "threshold_ms": 350.0,
+     "governing": "abs_floor",
+     "margin_x": 0.75,
+     "ratio_to_base": 1.21
+    },
+    "effect": {
+     "action_type": "restore_config",
+     "metric": "short.ttft_ms.p95",
+     "mode": "rel_baseline",
+     "tolerance_pct": 15.0,
+     "target_ms": null,
+     "p95_after_ms": 227.4,
+     "p95_base_ms": 217.1,
+     "offset_pct": 4.8,
+     "p95_ok": true,
+     "direction": "one_sided_not_worse",
+     "breach_windows_after": 0,
+     "event_ok": null,
+     "verdict": "not_measured",
+     "reason": "故障未成立，不判处置效果"
+    },
+    "undo": {
+     "undo_min_ratio_after": 0.9,
+     "p95_undo_ms": 492.7,
+     "p95_after_ms": 227.4,
+     "p95_base_ms": 217.1,
+     "threshold_ms": 204.6,
+     "ratio_to_base": 2.27,
+     "ratio_to_after": 2.17,
+     "p95_ok": true,
+     "confirmed": true,
+     "breach_windows_undo": 2,
+     "event_gate": "report_only",
+     "verdict": "not_measured",
+     "reason": "故障未成立，不判撤销"
+    },
+    "reason": "故障段 263.7 ms 未过 350.0 ms（倍数 1.21）"
+   },
+   "mechanism": {
+    "short_queue_p95_ms": 112.4,
+    "short_prefill_p95_ms": 137.4,
+    "short_ttft_p95_ms": 227.4,
+    "n_short": 81,
+    "note": "机制观察，只报不判；len 的 TTFT 不冒充恢复"
+   }
+  },
+  {
+   "run_id": "h-conc-s917",
+   "kind": "remediation",
+   "fault_class": "a-conc",
+   "seed": 917,
+   "action_type": "restore_config",
+   "p95_ttft_ms": {
+    "baseline": 230.0,
+    "fault": 3351.5,
+    "after": 236.8,
+    "undo": 372.8
+   },
+   "p95_prefill_ms": {
+    "baseline": 158.5,
+    "fault": 387.7,
+    "after": 159.2,
+    "undo": 135.7
+   },
+   "n": {
+    "baseline": 42,
+    "fault": 74,
+    "after": 86,
+    "undo": 39
+   },
+   "breach_windows": {
+    "baseline": 0,
+    "fault": 2,
+    "after": 0,
+    "undo": 2
+   },
+   "verdict": "pass",
+   "fail_mode": null,
+   "effect_metric": "short.ttft_ms.p95",
+   "effect_p95_after": 236.8,
+   "effect_offset_pct": 2.9,
+   "effect_target_ms": null,
+   "effect_verdict": "pass",
+   "undo_verdict": "pass",
+   "reason": null,
+   "judgement": {
+    "spec_version": 3,
+    "verdict": "pass",
+    "fail_mode": null,
+    "fault_valid": {
+     "verdict": "pass",
+     "p95_fault_ms": 3351.5,
+     "p95_base_ms": 230.0,
+     "threshold_ms": 350.0,
+     "governing": "abs_floor",
+     "margin_x": 9.58,
+     "ratio_to_base": 14.57
+    },
+    "effect": {
+     "action_type": "restore_config",
+     "metric": "short.ttft_ms.p95",
+     "mode": "rel_baseline",
+     "tolerance_pct": 15.0,
+     "target_ms": null,
+     "p95_after_ms": 236.8,
+     "p95_base_ms": 230.0,
+     "offset_pct": 2.9,
+     "p95_ok": true,
+     "direction": "one_sided_not_worse",
+     "breach_windows_after": 0,
+     "event_ok": null,
+     "verdict": "pass"
+    },
+    "undo": {
+     "undo_min_ratio_after": 0.9,
+     "p95_undo_ms": 372.8,
+     "p95_after_ms": 236.8,
+     "p95_base_ms": 230.0,
+     "threshold_ms": 213.1,
+     "ratio_to_base": 1.62,
+     "ratio_to_after": 1.57,
+     "p95_ok": true,
+     "confirmed": true,
+     "breach_windows_undo": 2,
+     "event_gate": "report_only",
+     "verdict": "pass"
+    }
+   },
+   "mechanism": {
+    "short_queue_p95_ms": 134.3,
+    "short_prefill_p95_ms": 159.2,
+    "short_ttft_p95_ms": 236.8,
+    "n_short": 86,
+    "note": "机制观察，只报不判；len 的 TTFT 不冒充恢复"
+   }
+  },
+  {
+   "run_id": "h-arrival-s915",
+   "kind": "remediation",
+   "fault_class": "a-arrival",
+   "seed": 915,
+   "action_type": "resize_capacity",
+   "p95_ttft_ms": {
+    "baseline": 220.5,
+    "fault": 601.2,
+    "after": 288.4,
+    "undo": 418.4
+   },
+   "p95_prefill_ms": {
+    "baseline": 135.5,
+    "fault": 138.1,
+    "after": 160.0,
+    "undo": 136.2
+   },
+   "n": {
+    "baseline": 25,
+    "fault": 86,
+    "after": 117,
+    "undo": 42
+   },
+   "breach_windows": {
+    "baseline": 0,
+    "fault": 2,
+    "after": 1,
+    "undo": 2
+   },
+   "verdict": "fail",
+   "fail_mode": null,
+   "effect_metric": "short.ttft_ms.p95",
+   "effect_p95_after": 288.4,
+   "effect_offset_pct": 30.8,
+   "effect_target_ms": null,
+   "effect_verdict": "fail",
+   "undo_verdict": "pass",
+   "reason": "处置段 288.4 ms 高于基线 220.5 × (1+15%)",
+   "judgement": {
+    "spec_version": 3,
+    "verdict": "fail",
+    "fail_mode": null,
+    "fault_valid": {
+     "verdict": "pass",
+     "p95_fault_ms": 601.2,
+     "p95_base_ms": 220.5,
+     "threshold_ms": 350.0,
+     "governing": "abs_floor",
+     "margin_x": 1.72,
+     "ratio_to_base": 2.73
+    },
+    "effect": {
+     "action_type": "resize_capacity",
+     "metric": "short.ttft_ms.p95",
+     "mode": "rel_baseline",
+     "tolerance_pct": 15.0,
+     "target_ms": null,
+     "p95_after_ms": 288.4,
+     "p95_base_ms": 220.5,
+     "offset_pct": 30.8,
+     "p95_ok": false,
+     "direction": "one_sided_not_worse",
+     "breach_windows_after": 1,
+     "event_ok": null,
+     "verdict": "fail",
+     "reason": "处置段 288.4 ms 高于基线 220.5 × (1+15%)"
+    },
+    "undo": {
+     "undo_min_ratio_after": 0.9,
+     "p95_undo_ms": 418.4,
+     "p95_after_ms": 288.4,
+     "p95_base_ms": 220.5,
+     "threshold_ms": 259.6,
+     "ratio_to_base": 1.9,
+     "ratio_to_after": 1.45,
+     "p95_ok": true,
+     "confirmed": true,
+     "breach_windows_undo": 2,
+     "event_gate": "report_only",
+     "verdict": "pass"
+    }
+   },
+   "mechanism": {
+    "short_queue_p95_ms": 175.8,
+    "short_prefill_p95_ms": 160.0,
+    "short_ttft_p95_ms": 288.4,
+    "n_short": 117,
+    "note": "机制观察，只报不判；len 的 TTFT 不冒充恢复"
+   }
+  },
+  {
+   "run_id": "h-arrival-s916",
+   "kind": "remediation",
+   "fault_class": "a-arrival",
+   "seed": 916,
+   "action_type": "resize_capacity",
+   "p95_ttft_ms": {
+    "baseline": 194.2,
+    "fault": 389.3,
+    "after": 249.3,
+    "undo": 394.9
+   },
+   "p95_prefill_ms": {
+    "baseline": 79.3,
+    "fault": 136.1,
+    "after": 160.3,
+    "undo": 160.8
+   },
+   "n": {
+    "baseline": 23,
+    "fault": 101,
+    "after": 107,
+    "undo": 45
+   },
+   "breach_windows": {
+    "baseline": 0,
+    "fault": 1,
+    "after": 0,
+    "undo": 2
+   },
+   "verdict": "fail",
+   "fail_mode": null,
+   "effect_metric": "short.ttft_ms.p95",
+   "effect_p95_after": 249.3,
+   "effect_offset_pct": 28.4,
+   "effect_target_ms": null,
+   "effect_verdict": "fail",
+   "undo_verdict": "pass",
+   "reason": "处置段 249.3 ms 高于基线 194.2 × (1+15%)",
+   "judgement": {
+    "spec_version": 3,
+    "verdict": "fail",
+    "fail_mode": null,
+    "fault_valid": {
+     "verdict": "pass",
+     "p95_fault_ms": 389.3,
+     "p95_base_ms": 194.2,
+     "threshold_ms": 350.0,
+     "governing": "abs_floor",
+     "margin_x": 1.11,
+     "ratio_to_base": 2.0
+    },
+    "effect": {
+     "action_type": "resize_capacity",
+     "metric": "short.ttft_ms.p95",
+     "mode": "rel_baseline",
+     "tolerance_pct": 15.0,
+     "target_ms": null,
+     "p95_after_ms": 249.3,
+     "p95_base_ms": 194.2,
+     "offset_pct": 28.4,
+     "p95_ok": false,
+     "direction": "one_sided_not_worse",
+     "breach_windows_after": 0,
+     "event_ok": null,
+     "verdict": "fail",
+     "reason": "处置段 249.3 ms 高于基线 194.2 × (1+15%)"
+    },
+    "undo": {
+     "undo_min_ratio_after": 0.9,
+     "p95_undo_ms": 394.9,
+     "p95_after_ms": 249.3,
+     "p95_base_ms": 194.2,
+     "threshold_ms": 224.4,
+     "ratio_to_base": 2.03,
+     "ratio_to_after": 1.58,
+     "p95_ok": true,
+     "confirmed": true,
+     "breach_windows_undo": 2,
+     "event_gate": "report_only",
+     "verdict": "pass"
+    }
+   },
+   "mechanism": {
+    "short_queue_p95_ms": 139.6,
+    "short_prefill_p95_ms": 160.3,
+    "short_ttft_p95_ms": 249.3,
+    "n_short": 107,
+    "note": "机制观察，只报不判；len 的 TTFT 不冒充恢复"
+   }
+  },
+  {
+   "run_id": "h-arrival-s917",
+   "kind": "remediation",
+   "fault_class": "a-arrival",
+   "seed": 917,
+   "action_type": "resize_capacity",
+   "p95_ttft_ms": {
+    "baseline": 230.7,
+    "fault": 3345.2,
+    "after": 266.8,
+    "undo": 932.0
+   },
+   "p95_prefill_ms": {
+    "baseline": 136.1,
+    "fault": 406.4,
+    "after": 159.5,
+    "undo": 246.1
+   },
+   "n": {
+    "baseline": 29,
+    "fault": 100,
+    "after": 107,
+    "undo": 49
+   },
+   "breach_windows": {
+    "baseline": 0,
+    "fault": 1,
+    "after": 1,
+    "undo": 2
+   },
+   "verdict": "fail",
+   "fail_mode": null,
+   "effect_metric": "short.ttft_ms.p95",
+   "effect_p95_after": 266.8,
+   "effect_offset_pct": 15.6,
+   "effect_target_ms": null,
+   "effect_verdict": "fail",
+   "undo_verdict": "pass",
+   "reason": "处置段 266.8 ms 高于基线 230.7 × (1+15%)",
+   "judgement": {
+    "spec_version": 3,
+    "verdict": "fail",
+    "fail_mode": null,
+    "fault_valid": {
+     "verdict": "pass",
+     "p95_fault_ms": 3345.2,
+     "p95_base_ms": 230.7,
+     "threshold_ms": 350.0,
+     "governing": "abs_floor",
+     "margin_x": 9.56,
+     "ratio_to_base": 14.5
+    },
+    "effect": {
+     "action_type": "resize_capacity",
+     "metric": "short.ttft_ms.p95",
+     "mode": "rel_baseline",
+     "tolerance_pct": 15.0,
+     "target_ms": null,
+     "p95_after_ms": 266.8,
+     "p95_base_ms": 230.7,
+     "offset_pct": 15.6,
+     "p95_ok": false,
+     "direction": "one_sided_not_worse",
+     "breach_windows_after": 1,
+     "event_ok": null,
+     "verdict": "fail",
+     "reason": "处置段 266.8 ms 高于基线 230.7 × (1+15%)"
+    },
+    "undo": {
+     "undo_min_ratio_after": 0.9,
+     "p95_undo_ms": 932.0,
+     "p95_after_ms": 266.8,
+     "p95_base_ms": 230.7,
+     "threshold_ms": 240.1,
+     "ratio_to_base": 4.04,
+     "ratio_to_after": 3.49,
+     "p95_ok": true,
+     "confirmed": true,
+     "breach_windows_undo": 2,
+     "event_gate": "report_only",
+     "verdict": "pass"
+    }
+   },
+   "mechanism": {
+    "short_queue_p95_ms": 172.2,
+    "short_prefill_p95_ms": 159.5,
+    "short_ttft_p95_ms": 266.8,
+    "n_short": 107,
+    "note": "机制观察，只报不判；len 的 TTFT 不冒充恢复"
+   }
+  },
+  {
+   "run_id": "h-len-s915",
+   "kind": "remediation",
+   "fault_class": "a-len",
+   "seed": 915,
+   "action_type": "isolate_long",
+   "p95_ttft_ms": {
+    "baseline": 276.9,
+    "fault": 586.0,
+    "after": 704.3,
+    "undo": 624.1
+   },
+   "p95_prefill_ms": {
+    "baseline": 136.6,
+    "fault": 400.7,
+    "after": 165.7,
+    "undo": 141.3
+   },
+   "n": {
+    "baseline": 39,
+    "fault": 32,
+    "after": 46,
+    "undo": 27
+   },
+   "breach_windows": {
+    "baseline": 0,
+    "fault": 2,
+    "after": 2,
+    "undo": 2
+   },
+   "verdict": "fail",
+   "fail_mode": null,
+   "effect_metric": "short.prefill_ms.p95",
+   "effect_p95_after": 165.7,
+   "effect_offset_pct": null,
+   "effect_target_ms": 300.0,
+   "effect_verdict": "fail",
+   "undo_verdict": "fail",
+   "reason": "处置后 TTFT 未低于故障段（方向不成立）",
+   "judgement": {
+    "spec_version": 3,
+    "verdict": "fail",
+    "fail_mode": null,
+    "fault_valid": {
+     "verdict": "pass",
+     "p95_fault_ms": 586.0,
+     "p95_base_ms": 276.9,
+     "threshold_ms": 415.3,
+     "governing": "rel_floor",
+     "margin_x": 1.41,
+     "ratio_to_base": 2.12
+    },
+    "effect": {
+     "action_type": "isolate_long",
+     "metric": "short.prefill_ms.p95",
+     "mode": "abs_max",
+     "tolerance_pct": null,
+     "target_ms": 300.0,
+     "p95_prefill_base_ms": 136.6,
+     "p95_prefill_fault_ms": 400.7,
+     "p95_prefill_after_ms": 165.7,
+     "fault_prefill_floor_ms": 350.0,
+     "mechanism_ok": true,
+     "ttft_direction_ok": false,
+     "p95_ttft_fault_ms": 586.0,
+     "p95_ttft_after_ms": 704.3,
+     "verdict": "fail",
+     "reason": "处置后 TTFT 未低于故障段（方向不成立）"
+    },
+    "undo": {
+     "undo_min_ratio_after": 0.9,
+     "p95_undo_ms": 624.1,
+     "p95_after_ms": 704.3,
+     "p95_base_ms": 276.9,
+     "threshold_ms": 633.9,
+     "ratio_to_base": 2.25,
+     "ratio_to_after": 0.89,
+     "p95_ok": false,
+     "confirmed": true,
+     "breach_windows_undo": 2,
+     "event_gate": "report_only",
+     "verdict": "fail",
+     "reason": "撤销段 624.1 ms 低于 0.90×处置后 704.3 = 633.9 ms"
+    }
+   },
+   "mechanism": {
+    "short_queue_p95_ms": 563.7,
+    "short_prefill_p95_ms": 165.7,
+    "short_ttft_p95_ms": 704.3,
+    "n_short": 46,
+    "note": "机制观察，只报不判；len 的 TTFT 不冒充恢复"
+   }
+  },
+  {
+   "run_id": "h-len-s916",
+   "kind": "remediation",
+   "fault_class": "a-len",
+   "seed": 916,
+   "action_type": "isolate_long",
+   "p95_ttft_ms": {
+    "baseline": 234.4,
+    "fault": 606.9,
+    "after": 694.3,
+    "undo": 395.7
+   },
+   "p95_prefill_ms": {
+    "baseline": 134.6,
+    "fault": 375.8,
+    "after": 140.3,
+    "undo": 137.2
+   },
+   "n": {
+    "baseline": 41,
+    "fault": 39,
+    "after": 39,
+    "undo": 22
+   },
+   "breach_windows": {
+    "baseline": 0,
+    "fault": 2,
+    "after": 2,
+    "undo": 2
+   },
+   "verdict": "fail",
+   "fail_mode": null,
+   "effect_metric": "short.prefill_ms.p95",
+   "effect_p95_after": 140.3,
+   "effect_offset_pct": null,
+   "effect_target_ms": 300.0,
+   "effect_verdict": "fail",
+   "undo_verdict": "fail",
+   "reason": "处置后 TTFT 未低于故障段（方向不成立）",
+   "judgement": {
+    "spec_version": 3,
+    "verdict": "fail",
+    "fail_mode": null,
+    "fault_valid": {
+     "verdict": "pass",
+     "p95_fault_ms": 606.9,
+     "p95_base_ms": 234.4,
+     "threshold_ms": 351.6,
+     "governing": "rel_floor",
+     "margin_x": 1.73,
+     "ratio_to_base": 2.59
+    },
+    "effect": {
+     "action_type": "isolate_long",
+     "metric": "short.prefill_ms.p95",
+     "mode": "abs_max",
+     "tolerance_pct": null,
+     "target_ms": 300.0,
+     "p95_prefill_base_ms": 134.6,
+     "p95_prefill_fault_ms": 375.8,
+     "p95_prefill_after_ms": 140.3,
+     "fault_prefill_floor_ms": 350.0,
+     "mechanism_ok": true,
+     "ttft_direction_ok": false,
+     "p95_ttft_fault_ms": 606.9,
+     "p95_ttft_after_ms": 694.3,
+     "verdict": "fail",
+     "reason": "处置后 TTFT 未低于故障段（方向不成立）"
+    },
+    "undo": {
+     "undo_min_ratio_after": 0.9,
+     "p95_undo_ms": 395.7,
+     "p95_after_ms": 694.3,
+     "p95_base_ms": 234.4,
+     "threshold_ms": 624.8,
+     "ratio_to_base": 1.69,
+     "ratio_to_after": 0.57,
+     "p95_ok": false,
+     "confirmed": true,
+     "breach_windows_undo": 2,
+     "event_gate": "report_only",
+     "verdict": "fail",
+     "reason": "撤销段 395.7 ms 低于 0.90×处置后 694.3 = 624.8 ms"
+    }
+   },
+   "mechanism": {
+    "short_queue_p95_ms": 610.6,
+    "short_prefill_p95_ms": 140.3,
+    "short_ttft_p95_ms": 694.3,
+    "n_short": 39,
+    "note": "机制观察，只报不判；len 的 TTFT 不冒充恢复"
+   }
+  },
+  {
+   "run_id": "h-len-s917",
+   "kind": "remediation",
+   "fault_class": "a-len",
+   "seed": 917,
+   "action_type": "isolate_long",
+   "p95_ttft_ms": {
+    "baseline": 233.7,
+    "fault": 965.5,
+    "after": 928.6,
+    "undo": 1498.0
+   },
+   "p95_prefill_ms": {
+    "baseline": 159.2,
+    "fault": 396.8,
+    "after": 140.1,
+    "undo": 611.3
+   },
+   "n": {
+    "baseline": 42,
+    "fault": 51,
+    "after": 36,
+    "undo": 18
+   },
+   "breach_windows": {
+    "baseline": 0,
+    "fault": 2,
+    "after": 2,
+    "undo": 2
+   },
+   "verdict": "pass",
+   "fail_mode": null,
+   "effect_metric": "short.prefill_ms.p95",
+   "effect_p95_after": 140.1,
+   "effect_offset_pct": null,
+   "effect_target_ms": 300.0,
+   "effect_verdict": "pass",
+   "undo_verdict": "pass",
+   "reason": null,
+   "judgement": {
+    "spec_version": 3,
+    "verdict": "pass",
+    "fail_mode": null,
+    "fault_valid": {
+     "verdict": "pass",
+     "p95_fault_ms": 965.5,
+     "p95_base_ms": 233.7,
+     "threshold_ms": 350.6,
+     "governing": "rel_floor",
+     "margin_x": 2.75,
+     "ratio_to_base": 4.13
+    },
+    "effect": {
+     "action_type": "isolate_long",
+     "metric": "short.prefill_ms.p95",
+     "mode": "abs_max",
+     "tolerance_pct": null,
+     "target_ms": 300.0,
+     "p95_prefill_base_ms": 159.2,
+     "p95_prefill_fault_ms": 396.8,
+     "p95_prefill_after_ms": 140.1,
+     "fault_prefill_floor_ms": 350.0,
+     "mechanism_ok": true,
+     "ttft_direction_ok": true,
+     "p95_ttft_fault_ms": 965.5,
+     "p95_ttft_after_ms": 928.6,
+     "p95_ok": true,
+     "breach_windows_after": 2,
+     "event_ok": null,
+     "verdict": "pass"
+    },
+    "undo": {
+     "undo_min_ratio_after": 0.9,
+     "p95_undo_ms": 1498.0,
+     "p95_after_ms": 928.6,
+     "p95_base_ms": 233.7,
+     "threshold_ms": 835.8,
+     "ratio_to_base": 6.41,
+     "ratio_to_after": 1.61,
+     "p95_ok": true,
+     "confirmed": true,
+     "breach_windows_undo": 2,
+     "event_gate": "report_only",
+     "verdict": "pass"
+    }
+   },
+   "mechanism": {
+    "short_queue_p95_ms": 846.8,
+    "short_prefill_p95_ms": 140.1,
+    "short_ttft_p95_ms": 928.6,
+    "n_short": 36,
+    "note": "机制观察，只报不判；len 的 TTFT 不冒充恢复"
+   }
+  },
+  {
+   "run_id": "h-normal-s915",
+   "kind": "normal",
+   "fault_class": null,
+   "seed": 915,
+   "verdict": "pass",
+   "fail_mode": null,
+   "reason": null,
+   "judgement": {
+    "spec_version": 4,
+    "verdict": "pass",
+    "event_heads": 0
+   }
+  },
+  {
+   "run_id": "h-normal-s916",
+   "kind": "normal",
+   "fault_class": null,
+   "seed": 916,
+   "verdict": "pass",
+   "fail_mode": null,
+   "reason": null,
+   "judgement": {
+    "spec_version": 4,
+    "verdict": "pass",
+    "event_heads": 0
+   }
+  }
+ ],
+ "reproducibility": [
+  {
+   "class": "conc",
+   "verdict": "pass",
+   "rule": "通过 seed 的 after 极差 <= 15%",
+   "values": [
+    239.8,
+    236.8
+   ],
+   "pass_n": 2,
+   "n": 3,
+   "diff_pct": 1.3
+  },
+  {
+   "class": "arrival",
+   "verdict": "not_measured",
+   "rule": "≥2/3 单独通过",
+   "pass_n": 0,
+   "n": 3,
+   "reason": "只有 0 个 seed 单独通过"
+  },
+  {
+   "class": "len",
+   "verdict": "fail",
+   "rule": "≥2/3 单独通过",
+   "pass_n": 1,
+   "n": 3,
+   "reason": "只有 1 个 seed 单独通过"
+  }
+ ]
+}
