@@ -301,6 +301,10 @@ def main() -> int:
         return 0
     cls = dict(CLASSES[args.klass])
     base_rate = BASE_RATE
+    if args.klass == "conc" and args.base_rate is not None:
+        base_rate = args.base_rate
+        cls["phases"] = [(0.0, base_rate)]
+        cls["fault_desc"] = f"第 21 s 起并发上限下调（基座 {base_rate:g} rps）"
     if args.klass == "arrival":
         base_rate = args.base_rate if args.base_rate is not None else ARRIVAL_DEFAULT_BASE
         surge = args.surge if args.surge is not None else ARRIVAL_DEFAULT_SURGE
