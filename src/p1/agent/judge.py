@@ -186,6 +186,153 @@ def undo(spec: dict[str, Any], base_p95: float | None, undo_p95: float | None,
     return out
 
 
+def effect_v3(spec: dict[str, Any], action_type: str, *,
+              base_ttft: float | None, fault_ttft: float | None,
+              after_ttft: float | None,
+              base_prefill: float | None, fault_prefill: float | None,
+              after_prefill: float | None,
+              breach_after: int | None) -> dict[str, Any]:
+    """S10 的分动作效果判据。
+
+    两类动作的目标不同，不能用一个量硬套：
+      · `restore_config` / `resize_capacity`：目标是把短请求 **TTFT** 拉回基线；
+      · `isolate_long`：单卡上隔不掉长 prefill 对短请求的阻塞，目标是把
+        **short prefill p95** 压到绝对上限（300 ms）。TTFT 仍单列报，不冒充恢复。
+
+    这是**预注册的分动作判据**（conf/s10.yaml），不是"看结果挑一个量"：
+    len 的 TTFT 在 S7 已实测 after 675.9 vs base 225.7，物理上回不去；
+    继续拿 TTFT 判它，只会得到"隔离无效"的错误结论。
+    """
+    cfg = spec["judgement"]["effect"]
+    by = cfg.get("by_action") or {}
+    acfg = by.get(action_type) or by.get("default") or {}
+    mode = acfg.get("mode", "rel_baseline")
+    tol = float(acfg.get("tolerance_pct", cfg.get("tolerance_pct", 15)))
+    metric = acfg.get("metric", "short.ttft_ms.p95")
+    out: dict[str, Any] = {
+        "action_type": action_type,
+        "metric": metric,
+        "mode": mode,
+        "tolerance_pct": tol if mode == "rel_baseline" else None,
+        "target_ms": acfg.get("target_ms") if mode == "abs_max" else None,
+    }
+
+    if mode == "rel_baseline":
+        b, a = _num(base_ttft), _num(after_ttft)
+        if b is None or a is None or b <= 0:
+            return {**out, "verdict": NOT_MEASURED, "reason": "基线或处置段 TTFT 无样本"}
+        rel = abs(a - b) / b * 100.0
+        p95_ok = rel <= tol
+        out.update(p95_after_ms=round(a, 1), p95_base_ms=round(b, 1),
+                   offset_pct=round(rel, 1), p95_ok=p95_ok)
+        if breach_after is None:
+            return {**out, "verdict": NOT_MEASURED, "event_ok": None,
+                    "reason": "处置段的告警数据缺失（该 run 未跑 diagnose）"}
+        event_ok = int(breach_after) == 0
+        out.update(breach_windows_after=int(breach_after), event_ok=event_ok,
+                   verdict=PASS if (p95_ok and event_ok) else FAIL)
+        if not p95_ok:
+            out["reason"] = f"处置段偏离基线 {rel:.1f}% > {tol:.0f}%"
+        elif not event_ok:
+            out["reason"] = f"处置段仍有 {int(breach_after)} 个越线窗（应静默）"
+        return out
+
+    if mode == "abs_max":
+        target = _num(acfg.get("target_ms"))
+        floor = _num(acfg.get("fault_prefill_floor_ms"))
+        b, f, a = _num(base_prefill), _num(fault_prefill), _num(after_prefill)
+        require_event = bool(acfg.get("require_event", True))
+        require_dir = bool(acfg.get("require_ttft_direction", False))
+        if target is None:
+            return {**out, "verdict": NOT_MEASURED, "reason": "abs_max 缺 target_ms"}
+        if b is None or f is None or a is None:
+            return {**out, "verdict": NOT_MEASURED,
+                    "reason": "基线/故障/处置段的 prefill 有缺样本"}
+        mech_ok = True if floor is None else f >= floor
+        out.update(p95_prefill_base_ms=round(b, 1), p95_prefill_fault_ms=round(f, 1),
+                   p95_prefill_after_ms=round(a, 1), target_ms=round(target, 1),
+                   fault_prefill_floor_ms=floor, mechanism_ok=mech_ok)
+        if not mech_ok:
+            return {**out, "verdict": NOT_MEASURED,
+                    "reason": f"故障段 prefill {f:.1f} < {floor:.1f} ms：机制没被证明"}
+        p95_ok = a <= target
+        # 方向：处置后 TTFT 不许比故障段更差。len 不要求回基线，但必须"有改善"。
+        fa, aa = _num(fault_ttft), _num(after_ttft)
+        dir_ok = None
+        if require_dir:
+            dir_ok = (fa is not None and aa is not None and aa < fa)
+            if not dir_ok:
+                out.update(ttft_direction_ok=False,
+                           p95_ttft_fault_ms=None if fa is None else round(fa, 1),
+                           p95_ttft_after_ms=None if aa is None else round(aa, 1))
+                return {**out, "verdict": FAIL,
+                        "reason": "处置后 TTFT 未低于故障段（方向不成立）"}
+            out.update(ttft_direction_ok=True,
+                       p95_ttft_fault_ms=round(fa, 1),
+                       p95_ttft_after_ms=round(aa, 1))
+        if require_event:
+            if breach_after is None:
+                return {**out, "verdict": NOT_MEASURED, "event_ok": None,
+                        "reason": "处置段的告警数据缺失（该 run 未跑 diagnose）"}
+            event_ok = int(breach_after) == 0
+        else:
+            # 机制判据不要求 TTFT 静默：len 的 TTFT 仍会越线，报告单列。
+            event_ok = None
+        out.update(p95_ok=p95_ok,
+                   breach_windows_after=None if breach_after is None else int(breach_after),
+                   event_ok=event_ok,
+                   verdict=PASS if (p95_ok and (event_ok is not False)) else FAIL)
+        if not p95_ok:
+            out["reason"] = f"处置段 short prefill {a:.1f} ms > {target:.1f} ms"
+        elif event_ok is False:
+            out["reason"] = f"处置段仍有 {int(breach_after)} 个越线窗（应静默）"
+        return out
+
+    return {**out, "verdict": NOT_MEASURED, "reason": f"未知 effect.mode {mode!r}"}
+
+
+def judge_run_v3(spec: dict[str, Any], *, action_type: str,
+                 base_ttft: float | None, fault_ttft: float | None,
+                 after_ttft: float | None,
+                 base_prefill: float | None, fault_prefill: float | None,
+                 after_prefill: float | None,
+                 breach_after: int | None,
+                 undo_ttft: float | None = None,
+                 breach_undo: int | None = None) -> dict[str, Any]:
+    """S10 一个 run 的完整裁决（分动作效果 + TTFT 撤销）。"""
+    fv = fault_valid(spec, base_ttft, fault_ttft)
+    eff = effect_v3(spec, action_type, base_ttft=base_ttft,
+                    fault_ttft=fault_ttft, after_ttft=after_ttft,
+                    base_prefill=base_prefill, fault_prefill=fault_prefill,
+                    after_prefill=after_prefill, breach_after=breach_after)
+    und = (undo(spec, base_ttft, undo_ttft, breach_undo)
+           if (undo_ttft is not None or breach_undo is not None) else None)
+
+    if fv["verdict"] == NOT_MEASURED:
+        return {"spec_version": 3, "verdict": NOT_MEASURED, "fail_mode": "not_measured",
+                "fault_valid": fv, "effect": eff, "undo": und,
+                "reason": fv.get("reason", "故障判据没数据")}
+    if fv["verdict"] == FAIL:
+        eff = {**eff, "verdict": NOT_MEASURED, "reason": "故障未成立，不判处置效果"}
+        if und is not None:
+            und = {**und, "verdict": NOT_MEASURED, "reason": "故障未成立，不判撤销"}
+        return {"spec_version": 3, "verdict": NOT_MEASURED, "fail_mode": "no_fault",
+                "fault_valid": fv, "effect": eff, "undo": und,
+                "reason": f"故障段 {fv.get('p95_fault_ms')} ms 未过 "
+                          f"{fv.get('threshold_ms')} ms（倍数 {fv.get('ratio_to_base')}）"}
+
+    verdicts = [eff["verdict"]] + ([und["verdict"]] if und else [])
+    if NOT_MEASURED in verdicts:
+        overall, fail_mode = NOT_MEASURED, "not_measured"
+    elif FAIL in verdicts:
+        overall, fail_mode = FAIL, None
+    else:
+        overall, fail_mode = PASS, None
+    return {"spec_version": 3, "verdict": overall, "fail_mode": fail_mode,
+            "fault_valid": fv, "effect": eff, "undo": und}
+
+
+
 def reproducibility(spec: dict[str, Any], a: dict[str, Any],
                     b: dict[str, Any]) -> dict[str, Any]:
     """两个 seed 的可复现性：各自单独成立，且 after 绝对水平接近。

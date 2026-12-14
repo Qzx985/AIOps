@@ -121,9 +121,8 @@ def main() -> int:
     o = sub.add_parser("observe", help="闭合观察窗")
     o.add_argument("--action-id", required=True)
     o.add_argument("--run-id", required=True)
-    o.add_argument("--spec-version", type=int, default=1, choices=(1, 2),
-                   help="判据版本：1=conf/s6.yaml（历史口径），2=conf/s6_v2.yaml。"
-                        "v2 的结论会带 spec_version=2 写进账本，事后可分")
+    o.add_argument("--spec-version", type=int, default=1, choices=(1, 2, 3),
+                   help="判据版本：1=conf/s6.yaml，2=conf/s6_v2.yaml，3=conf/s10.yaml。")
 
     args = ap.parse_args()
     with obsdb.ObsDB() as store:

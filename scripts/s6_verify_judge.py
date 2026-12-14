@@ -232,11 +232,41 @@ def main() -> int:
           and "second_was_wrong" in und            # 保留"为什么删"的记录
           and ">= 1" in str(und["event_criterion"]),
           f"v2 的 undo.event_criterion = {und['event_criterion']}")
+    v3 = propose.load_spec(version=3)
+    check("v3 声明 supersedes=v2 且 len 按 prefill 绝对上限",
+          v3["supersedes"] == "conf/s6_v2.yaml"
+          and v3["judgement"]["effect"]["by_action"]["isolate_long"]["mode"] == "abs_max"
+          and v3["judgement"]["effect"]["by_action"]["isolate_long"]["target_ms"] == 300)
     try:
-        propose.load_spec(version=3)
+        propose.load_spec(version=4)
         check("未知版本被拒", False, "竟然没抛")
     except ValueError as e:
         check("未知版本被拒", True, str(e)[:60])
+
+    # v3 的分动作判据：len 的 TTFT 仍越线，但 prefill 达标 → 机制效果 pass
+    len_pass = judge.judge_run_v3(
+        v3, action_type="isolate_long", base_ttft=225.0, fault_ttft=900.0,
+        after_ttft=600.0, base_prefill=120.0, fault_prefill=600.0,
+        after_prefill=250.0, breach_after=2, undo_ttft=900.0, breach_undo=2)
+    check("v3 len：prefill 250≤300 且 TTFT 有改善 → effect pass（不要求 TTFT 静默）",
+          len_pass["effect"]["verdict"] == judge.PASS
+          and len_pass["effect"]["event_ok"] is None,
+          f"effect={len_pass['effect']['verdict']}, verdict={len_pass['verdict']}")
+    len_fail = judge.judge_run_v3(
+        v3, action_type="isolate_long", base_ttft=225.0, fault_ttft=900.0,
+        after_ttft=600.0, base_prefill=120.0, fault_prefill=600.0,
+        after_prefill=340.0, breach_after=2, undo_ttft=900.0, breach_undo=2)
+    check("v3 len：prefill 340>300 → effect fail",
+          len_fail["effect"]["verdict"] == judge.FAIL,
+          f"effect={len_fail['effect']['verdict']}")
+    rel_pass = judge.judge_run_v3(
+        v3, action_type="restore_config", base_ttft=225.0, fault_ttft=900.0,
+        after_ttft=230.0, base_prefill=120.0, fault_prefill=600.0,
+        after_prefill=130.0, breach_after=0, undo_ttft=900.0, breach_undo=2)
+    check("v3 conc：TTFT 230 回基线 + 0 越线窗 → pass",
+          rel_pass["effect"]["verdict"] == judge.PASS
+          and rel_pass["verdict"] == judge.PASS,
+          f"verdict={rel_pass['verdict']}")
 
     print("\n=== 7. manifest 的判据版本字段 ===")
     import tempfile  # noqa: PLC0415

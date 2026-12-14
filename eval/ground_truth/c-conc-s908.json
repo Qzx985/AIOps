@@ -1,0 +1,36 @@
+{
+  "run_id": "c-conc-s908",
+  "label_version": 1,
+  "fault_class": "c-conc",
+  "fault_dim": "batcher.max_num_seqs",
+  "fault_onset_s": 45.0,
+  "fault_onset_ref": "runs.load_t0_ns + fault_onset_s * 1e9",
+  "window_s": 15.0,
+  "window_mode": "non_overlapping",
+  "seed": 908,
+  "injected": {
+    "phases": [
+      {
+        "start_s": 0.0,
+        "arrival_rate_rps": 2.67,
+        "prompt_mix": "short"
+      }
+    ],
+    "config_changes": [
+      {
+        "at_s": 45.0,
+        "key": "max_num_seqs",
+        "value": 8
+      },
+      {
+        "at_s": 60.0,
+        "key": "token_budget",
+        "value": 1536
+      }
+    ]
+  },
+  "strength_rule": "c-conc：服务侧并发上限 15→8（与 f-conc 同强度；8 == batch_target，退化为锁步串行批）",
+  "expected_signal": "有效并发上限减半 → 队列累积；到达率不变",
+  "readable_by": "只有 eval/ 下程序（AGENT.md B.12）",
+  "created_at": "2026-12-10T11:10:00+08:00"
+}

@@ -1,0 +1,200 @@
+# conf/s10.yaml — S10 预注册判据（新 seed 重 freeze；机制判据）
+#
+# 规则：本文件必须在**跑任何 S10 评估数据之前** commit（AGENT.md B.10）。
+# 之后只允许新增版本，不许原地改。历史 `conf/s6*.yaml` 一字不动。
+#
+# 这一轮只解决三件事（S9 验收 §5 的三项未达成）：
+#   1. G6：处置效果判据换成"绝对基线 + 噪声底"；
+#   2. G7：新 seed 的最终测试，每类 2 个 seed；
+#   3. 混叠对照：新 seed + 由噪声底推出的容差。
+#
+# 关键设计：`isolate_long` 的目标不是 TTFT，而是 short prefill。
+# 依据（S7 实测，不是看新数据）：
+#   h-len 处置段 short ttft p95 675.9 vs 基线 225.7（200%），但 prefill 270 ms；
+#   a-len-p3/4/5 处置段 prefill 249/255/258 ms。
+# 单卡上长请求的 prefill 会占满 GPU，隔离只能把它从"与短请求混装"降为
+# "单独一条长请求"，不能把短请求从 1.2 s 的长 prefill 后面挪开。
+# 所以 len 类按**机制判据**：short prefill p95 ≤ 300 ms；TTFT 仍单列报，
+# 且必须在报告里写"未恢复（排队仍在）"。
+
+version: 3
+created_at: "2026-12-14"
+preregistered: true
+phase: S10
+supersedes: conf/s6_v2.yaml
+applies_to: s10_runs_only
+status: active
+
+provenance:
+  decisions_from: |
+    2026-12-14 用户拍板：len 类按机制判据（short prefill ≤300 ms），
+    conc/arrival 仍按 TTFT 回基线；用新 seed 重新 freeze，三项一起补。
+  noise_floor_from_existing:
+    - "同配置同 seed 重复（c-burst 4.6 rps seed101：pilot vs 正式）池化 p95 640.3 vs 374.5，差 52.4%"
+    - "conc 处置段跨 seed（a-conc-s101/103）：227.8 vs 232.4，差 2.0%"
+    - "len 处置段 prefill（a-len-p3/4/5）：249 / 255 / 258 ms，极差 3.6%"
+    - "arrival 处置段跨 seed（a-arrival-p17/p32）：230.6 vs 231.2，差 0.3%"
+  thresholds:
+    effect_ttft_pct: 15
+    effect_prefill_abs_ms: 300
+    alignment_pct: 25
+    why_effect_15: "处置段 absolute 噪声 2.0%~8.2%；15% ≈ 噪声上限 ×1.8，与 s6_v2 同一口径"
+    why_prefill_300: "实测处置段 249–270 ms；300 = 上限 ×1.11，留 30 ms 余量。基线 prefill 约 120 ms，回不到基线是单卡机制，不冒充"
+    why_align_25: "同配置同 seed 重复差 52.4%，3 seed 池化 10% 容差的 bootstrap 通过率仅 24.9%；25% 是 5 seed 下可稳定判定的最小档，报告须报实测差值"
+
+# ============================================================================
+# §1 时段（沿用 v1/v2，不改；否则不能与旧组并列）
+# ============================================================================
+
+timeline:
+  duration_s: 111
+  discard_start_s: 6
+  window_s: 15
+  segments:
+    baseline: [0]
+    fault: [1, 2]
+    after: [3, 4]
+    undo: [5, 6]
+  onset_s: 21
+  action_at_s: 51
+  undo_at_s: 81
+
+# ============================================================================
+# §2 判据
+# ============================================================================
+
+judgement:
+  spec_version: 3
+  anchor: baseline
+  fault_valid:
+    rule: "p95(fault ttft) >= max(350, 1.5 × p95(baseline ttft))"
+    abs_floor_ms: 350
+    rel_floor: 1.5
+    why: "故障必须先被证明；len 的机制判据不改变这一条，故障仍按 TTFT 成立"
+
+  effect:
+    # 默认口径：TTFT 回基线 ±15%，且处置段 0 越线窗。
+    mode: rel_baseline
+    metric: short.ttft_ms.p95
+    tolerance_pct: 15
+    require_event: true
+    by_action:
+      restore_config:
+        mode: rel_baseline
+        metric: short.ttft_ms.p95
+        tolerance_pct: 15
+        require_event: true
+      resize_capacity:
+        mode: rel_baseline
+        metric: short.ttft_ms.p95
+        tolerance_pct: 15
+        require_event: true
+      isolate_long:
+        # 机制判据：隔离的目标是短 prefill；TTFT 不冒充恢复。
+        mode: abs_max
+        metric: short.prefill_ms.p95
+        target_ms: 300
+        fault_prefill_floor_ms: 350
+        require_event: false
+        require_ttft_direction: true
+        why: |
+          单卡上长 prefill 占满 GPU，隔离不能把短请求从它后面挪开。
+          实测处置段 prefill 249–270 ms、TTFT 675.9（h-len），
+          所以 len 只判 prefill；TTFT 仍按 SLO 单列，报告写"未恢复"。
+          这不是放宽判据，是把"动作实际作用的阶段"与"用户感知的 SLO"分开报。
+
+  undo:
+    rule: "p95(undo ttft, 只看 w6) >= 1.5 × p95(baseline ttft)"
+    undo_rel_floor: 1.5
+    eval_windows: [6]
+    event_criterion: "undo 段（w5+w6）越线窗数 >= 1"
+    both_required: true
+    why: "撤销=回到故障态，告警重现才是成立；w5 是过渡窗，不评"
+
+  reproducibility:
+    rule: "同类别两个 seed：各自单独通过；after 绝对水平相对差 <= 15%"
+    after_abs_diff_pct: 15
+    len_rule: "两个 seed 的 short prefill 都 <=300 ms（绝对目标，不比相对差）"
+
+# ============================================================================
+# §3 数据划分（跑前写死；holdout 不参与任何判据形成）
+# ============================================================================
+
+data_split:
+  g6_dev_seeds: [902, 903]          # 处置组：G6 判据在 freeze2 前已定，可用
+  g7_holdout_seeds: [904, 905]      # 最终测试：只跑一次，不回头调
+  normal_seeds: [904, 905]
+  alignment_seeds: [907, 908, 909, 910, 911]
+  rule: |
+    · G6 = 3 类 × 2 seed（902/903）；G7 = 3 类 × 2 seed（904/905）+ 正常组 2 组；
+    · 907–911 只用于混叠对照（与处置组不同条件，互不污染）；
+    · 任何一个 seed 只用一次；改参数=新 run_id。
+  split_rationale: |
+    S7 的失败不是"数据不够"，是判据把 fault 当分母。S10 判据只依赖 baseline
+    与 prefill 绝对值，故 G6/G7 可以分 seed 独立评估；G6 用 902/903，
+    holdout 用 904/905——不拿 holdout 调任何阈值。
+
+# ============================================================================
+# §4 对照组（新 seed，容差 25%）
+# ============================================================================
+
+alignment:
+  tolerance_pct: 25
+  metric: short.ttft_ms.p95
+  scope: "故障段整窗 [2,3,4] 跨 seed 池化"
+  seeds: [907, 908, 909, 910, 911]
+  arms:
+    c-burst: {var: workload.arrival_rate_rps, from: 2.67, to: 4.6}
+    c-conc:  {var: batcher.max_num_seqs, from: 15, to: 8}
+  judge: "|p95_burst − p95_conc| / mean <= 25%"
+  report: "必须同时报逐 seed 差、池化差、每窗 n；10% 的旧口径只作附录"
+
+# ============================================================================
+# §5 动作与账本（沿用，不改）
+# ============================================================================
+
+actions:
+  cause_map:
+    concurrency_limit_drop: restore_config
+    arrival_surge: resize_capacity
+    input_length_shift: isolate_long
+    batch_tail_effect: null
+  restore_config:
+    class: a-conc
+    base_slots: 15
+    action: "max_num_seqs 8 → 15"
+    undo: "15 → 8"
+  resize_capacity:
+    class: a-arrival
+    base_slots: 10
+    base_rate_rps: 1.7
+    fault_rate_rps: 3.5
+    action: "max_num_seqs 10 → 15"
+    undo: "15 → 10"
+  isolate_long:
+    class: a-len
+    base_slots: 15
+    action: "长请求转独立队列（long_max_num_seqs=4）"
+    undo: "并回单队列"
+  action_params:
+    isolate_long: {long_max_num_seqs: 4}
+    resize_capacity: {to_max_num_seqs: 15}
+    restore_config: {to_max_num_seqs: 15}
+
+ledger:
+  rows_per_action: 5
+  spec_version_in_row: "observed.result.spec_version 必须写 3"
+
+prerequisites:
+  diagnose_required: "处置组必须跑过诊断（run.py 在 observe 前自动写）；空 incidents 不等于没告警"
+  min_samples: 20
+  fail_modes:
+    no_fault: "故障段未过 fault_valid"
+    not_measured: "样本不足 / 未诊断"
+    undersized: "段内 n<20"
+
+known_limits:
+  - "len 的 TTFT 不会回到基线：单卡长 prefill 仍阻塞短请求；G7 的 len 通过是机制层，不是 SLO 层。"
+  - "S10 只重跑处置/对照，不重跑 12 组主实验；主实验的吞吐/转折点仍引用 S3。"
+  - "混叠容差 25% 比旧 10% 宽；这是由同配置重复 52.4% 的噪声决定的，报告必须报实测差，不许只写 PASS。"
+  - "G6/G7 每类只有 2 seed；可复现性只到 2 点，不构成分布。"

@@ -140,12 +140,17 @@ def main() -> int:
     ap.add_argument("--burst", type=float, help="三组 c-burst-s{101,102,103}，给定 X")
     ap.add_argument("--pilot-burst", type=float, help="单组 pilot（不占正式 id）")
     ap.add_argument("--seed", type=int, default=101)
+    ap.add_argument("--seeds", nargs="+", type=int,
+                    help="正式臂种子（默认 101 102 103；S10 用 907–911）")
+    ap.add_argument("--tolerance-pct", type=float, default=10.0,
+                    help="写进 notes 的对齐容差（仅说明，判定读 spec）")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
+    seeds = args.seeds or [101, 102, 103]
 
     made = 0
     if args.conc:
-        for seed in (101, 102, 103):
+        for seed in seeds:
             write(f"c-conc-s{seed}", seed,
                   phases=[(0.0, BASE_RATE)],
                   changes=[(ONSET_S, "max_num_seqs", 8),
@@ -156,7 +161,7 @@ def main() -> int:
                       f"  第 45 s 起并发上限与第 60 s 起一个不生效的键发生变化（见 config_changes）；\n"
                       f"  变更性质不在本文件里记录（AGENT.md B.12）。\n\n"
                       f"  对齐口径：故障段整窗 w2–w4 × 3 seed 池化的 short.ttft.p95，\n"
-                      f"  容差 10%（conf/s5.yaml::ablation）。"),
+                      f"  容差 {args.tolerance_pct:g}%（conf/s5.yaml / s10.yaml::alignment）。"),
                   dry=args.dry_run, truth_class="c-conc",
                   fault_dim="batcher.max_num_seqs")
             made += 1
@@ -168,7 +173,7 @@ def main() -> int:
 
     if args.burst is not None:
         burst_rate_guard(args.burst)
-        for seed in (101, 102, 103):
+        for seed in seeds:
             write(f"c-burst-s{seed}", seed,
                   phases=[(0.0, BASE_RATE), (ONSET_S, args.burst)],
                   changes=[(IRRELEVANT_AT_S, "token_budget", 1536)],
@@ -179,7 +184,7 @@ def main() -> int:
                       f"  （与 f-arrival 同机制，只弱化强度）；第 60 s 改一个不生效的键。\n"
                       f"  变更性质不在本文件里记录（AGENT.md B.12）。\n\n"
                       f"  X 的定档依据写在 s5-pilot-c-burst*-s101 的结果与 ADR 0006 D-33 里。\n"
-                      f"  对齐口径：故障段整窗 w2–w4 × 3 seed 池化，容差 10%。"),
+                      f"  对齐口径：故障段整窗 w2–w4 × {len(seeds)} seed 池化，容差 {args.tolerance_pct:g}%。"),
                   dry=args.dry_run, truth_class="c-burst",
                   fault_dim="workload.arrival_rate_rps")
             made += 1

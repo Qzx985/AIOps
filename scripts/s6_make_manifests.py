@@ -127,7 +127,7 @@ def notes(cls: dict, seed: int, base_rate: float = BASE_RATE) -> str:
 
 
 def write(run_id: str, seed: int, name: str, cls: dict, dry: bool,
-          *, base_rate: float = BASE_RATE) -> None:
+          *, base_rate: float = BASE_RATE, spec_version: int = 2) -> None:
     text = HEADER.format(run_id=run_id, seed=seed) + "\n" + (
         f"run_id: {run_id}\n"
         "policy: fcfs\n"
@@ -151,8 +151,9 @@ def write(run_id: str, seed: int, name: str, cls: dict, dry: bool,
         f"{changes_block(cls['changes'])}"
         f"{plan_block(run_id)}"
         # 判据版本进 manifest：它决定"这个处置算不算成功"，属于跑之前就该定死的东西。
-        # 新生成的 manifest 一律 v2（conf/s6_v2.yaml）；历史 34 份缺省即 1，逐字不变。
-        "judgement_spec_version: 2\n"
+        # 默认 v2（conf/s6_v2.yaml）；S10 用 --spec-version 3（conf/s10.yaml）。
+        # 历史 34 份缺省即 1，逐字不变。
+        f"judgement_spec_version: {int(spec_version)}\n"
         f"notes: '{notes(cls, seed, base_rate)}'\n")
     p = RUNS / f"{run_id}.yaml"
     if dry:
@@ -191,7 +192,8 @@ def write(run_id: str, seed: int, name: str, cls: dict, dry: bool,
 
 
 def write_normal(run_id: str, seed: int, dry: bool,
-                 *, base_rate: float = BASE_RATE, base_slots: int = 15) -> None:
+                 *, base_rate: float = BASE_RATE, base_slots: int = 15,
+                 spec_version: int = 2) -> None:
     """**正常组**：不注入故障、不执行处置，只跑基座。
 
     为什么要单独一组：holdout 的处置组判"处置有效"，正常组判"**误报为 0**"。
@@ -203,7 +205,7 @@ def write_normal(run_id: str, seed: int, dry: bool,
       · 没有 action_plan（所以不需要人工 approve，也走不到 observe）；
       · ground truth 里**没有 `remediation` 键**——`make eval` 就是靠这个分派到"正常组"。
 
-    `judgement_spec_version` 仍写 2：该字段说的是"这个 run 按哪版判据判"，
+    `judgement_spec_version` 默认 2：该字段说的是"这个 run 按哪版判据判"，
     正常组也要被判（误报为 0），只是不走 `execute.observe`。
     """
     text = f"""\
@@ -236,7 +238,7 @@ policy_config:
 service_config: conf/service/pinned-kv.yaml
 model_revision: b968826d9c46dd6066d109eabc6255188de91218
 engine: vllm 0.34.0
-judgement_spec_version: 2
+judgement_spec_version: {int(spec_version)}
 notes: 'S7 holdout 正常组，seed={seed}。
 
   基座：short@{base_rate:g} rps / fcfs / batch_target=8 / max_wait=50 / 并发上限 {base_slots}。
@@ -288,11 +290,14 @@ def main() -> int:
                     help="run_id 前缀：a=处置组（S6），h=holdout（S7）")
     ap.add_argument("--normal", action="store_true",
                     help="生成正常组（不注入、不处置、真值里无 remediation）")
+    ap.add_argument("--spec-version", type=int, default=2, choices=(1, 2, 3),
+                    help="judgement_spec_version：2=S7（默认），3=S10")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
     if args.normal:
         for seed in args.seeds:
-            write_normal(f"h-normal-s{seed}", seed, args.dry_run)
+            write_normal(f"h-normal-s{seed}", seed, args.dry_run,
+                         spec_version=args.spec_version)
         return 0
     cls = dict(CLASSES[args.klass])
     base_rate = BASE_RATE
@@ -305,7 +310,7 @@ def main() -> int:
     tag = f"-{args.tag}" if args.tag else ""
     for seed in args.seeds:
         write(f"{args.prefix}-{args.klass}{tag}-s{seed}", seed, args.klass, cls,
-              args.dry_run, base_rate=base_rate)
+              args.dry_run, base_rate=base_rate, spec_version=args.spec_version)
     return 0
 
 

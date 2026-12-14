@@ -1,0 +1,41 @@
+{
+  "run_id": "a-arrival-s902",
+  "label_version": 1,
+  "fault_class": "a-arrival",
+  "fault_dim": "workload.arrival_rate_rps",
+  "fault_onset_s": 21.0,
+  "fault_onset_ref": "runs.load_t0_ns + fault_onset_s * 1e9",
+  "window_s": 15.0,
+  "window_mode": "non_overlapping",
+  "seed": 902,
+  "injected": {
+    "phases": [
+      {
+        "start_s": 0.0,
+        "arrival_rate_rps": 1.7,
+        "prompt_mix": "short"
+      },
+      {
+        "start_s": 21.0,
+        "arrival_rate_rps": 3.5,
+        "prompt_mix": "short"
+      }
+    ],
+    "config_changes": [
+      {
+        "at_s": 0.5,
+        "key": "max_num_seqs",
+        "value": 10
+      }
+    ]
+  },
+  "remediation": {
+    "apply_at_s": 51.0,
+    "undo_at_s": 81.0,
+    "action_type": "resize_capacity"
+  },
+  "strength_rule": "第 21 s 起到达率从 1.7 阶跃到 3.5 rps；处置= 第 51 s 起把并发上限上调到 15",
+  "expected_signal": "故障段 P95 上升 → 处置段回落 → 撤销段回到故障段水平",
+  "readable_by": "只有 eval/ 下程序（AGENT.md B.12）",
+  "created_at": "2026-12-10T17:20:00+08:00"
+}

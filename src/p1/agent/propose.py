@@ -38,7 +38,7 @@ class ProposalRefused(RuntimeError):
     """
 
 
-S6_SPECS = {1: "conf/s6.yaml", 2: "conf/s6_v2.yaml"}
+S6_SPECS = {1: "conf/s6.yaml", 2: "conf/s6_v2.yaml", 3: "conf/s10.yaml"}
 
 
 def load_spec(path: Any = None, version: int | None = None) -> dict[str, Any]:
@@ -46,11 +46,12 @@ def load_spec(path: Any = None, version: int | None = None) -> dict[str, Any]:
 
     `version` 是**判据版本**，不是"最新版"：
       - 1（默认）→ `conf/s6.yaml`      —— 历史数据只能按它判，行为一字不动；
-      - 2        → `conf/s6_v2.yaml`   —— 只对新数据生效（`applies_to: new_runs_only`）。
+      - 2        → `conf/s6_v2.yaml`   —— S7 holdout 的锚换成 baseline；
+      - 3        → `conf/s10.yaml`     —— S10：len 类按机制判（short prefill ≤ 300 ms）。
 
     默认仍是 1 是有意的：账本里已有的 `observed` 行是按 v1 判的，
     改默认值会让"重放一条旧动作"得到一个不同的结论，而账本只追加、不解释历史。
-    要按 v2 判必须显式要，并且 v2 的结论会带着 `spec_version=2` 写进账本。
+    要按新版判必须显式要，并且结论会带着 `spec_version=3` 写进账本。
     """
     import yaml  # noqa: PLC0415
 
@@ -131,10 +132,11 @@ def undo_criterion(spec: dict[str, Any]) -> dict[str, str]:
         w = j.get("eval_windows") or spec["timeline"]["segments"]["undo"]
         win = "w" + "+w".join(str(x) for x in w)
         rel = float(j["undo_rel_floor"])
+        spec_name = "conf/s10.yaml" if int(spec.get("version") or 1) >= 3 else "conf/s6_v2.yaml"
         return {
             "short": f"p95 ≥{rel:g}× 基线且该段有越线窗",
             "sentence": (f"撤销后按 {win} 复核 p95 ≥{rel:g}× 基线，"
-                         f"且该段有越线窗（conf/s6_v2.yaml::judgement.undo）"),
+                         f"且该段有越线窗（{spec_name}::judgement.undo）"),
             "expect": (f"预期 {win} 的 short ttft p95 回到 ≥{rel:g}× 基线，"
                        f"且撤销段**重新出现越线窗**——撤销=回到故障态，"
                        f"告警重现才是它生效的证据，不是「不再新发」"),

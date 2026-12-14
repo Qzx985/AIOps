@@ -1,0 +1,36 @@
+{
+  "run_id": "h-conc-s905",
+  "label_version": 1,
+  "fault_class": "a-conc",
+  "fault_dim": "batcher.max_num_seqs",
+  "fault_onset_s": 21.0,
+  "fault_onset_ref": "runs.load_t0_ns + fault_onset_s * 1e9",
+  "window_s": 15.0,
+  "window_mode": "non_overlapping",
+  "seed": 905,
+  "injected": {
+    "phases": [
+      {
+        "start_s": 0.0,
+        "arrival_rate_rps": 2.67,
+        "prompt_mix": "short"
+      }
+    ],
+    "config_changes": [
+      {
+        "at_s": 21.0,
+        "key": "max_num_seqs",
+        "value": 8
+      }
+    ]
+  },
+  "remediation": {
+    "apply_at_s": 51.0,
+    "undo_at_s": 81.0,
+    "action_type": "restore_config"
+  },
+  "strength_rule": "第 21 s 起服务侧并发上限下调；处置= 第 51 s 起把并发上限调回基座",
+  "expected_signal": "故障段 P95 上升 → 处置段回落 → 撤销段回到故障段水平",
+  "readable_by": "只有 eval/ 下程序（AGENT.md B.12）",
+  "created_at": "2026-12-10T17:20:00+08:00"
+}

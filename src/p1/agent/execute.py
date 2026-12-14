@@ -116,11 +116,12 @@ def apply(store: Any, action_id: str, base_url: str, *, run_id: str,
             "target_config_version": target_version, "undo_of": undo_of}
 
 
-# 一条观测：(planned_ns, prompt_class, status, ttft_ms)。
+# 一条观测：(planned_ns, prompt_class, status, ttft_ms, prefill_ms)。
 # 之所以把它抽象出来，是因为**观察窗在 run 进行中就要闭合**（81 s），
 # 而 requests 行要等 run 结束才批量落库 —— 那时库里什么都查不到。
 # 所以同一份算法要能吃两种来源：库里的行，或负载器内存里的记录。
-Series = list[tuple[int, str, str, float | None]]
+# v3 增加 prefill：len 类的机制判据看短请求 prefill，不看 TTFT。
+Series = list[tuple[int, str, str, float | None, float | None]]
 
 
 def series_from_db(store: Any, run_id: str) -> tuple[Series, Any]:
@@ -143,19 +144,28 @@ def series_from_db(store: Any, run_id: str) -> tuple[Series, Any]:
     for r in rows:
         d = timing.derive(dict(r))
         series.append((int(r["planned_ns"]), str(r["prompt_class"]),
-                       str(r["status"]), d["ttft_ms"]))
+                       str(r["status"]), d["ttft_ms"], d["prefill_ms"]))
     return series, wins
 
 
-def p95_of(series: Series, wins: list[Any], windows: list[int]) -> tuple[float | None, int]:
-    """某几个整窗里 short ttft 的池化 p95（与 S5 的混叠口径同一条算法）。"""
+def p95_of(series: Series, wins: list[Any], windows: list[int],
+           metric: str = "ttft") -> tuple[float | None, int]:
+    """某几个整窗里 short 的池化 p95（与 S5 的混叠口径同一条算法）。
+
+    `metric=ttft`（默认，v1/v2 行为一字不变）或 `prefill`（S10 的 len 机制判据）。
+    两种都是 success + short；prefill 的定义仍取 `timing.derive`，不在这里另算。
+    """
+    if metric not in ("ttft", "prefill"):
+        raise ValueError(f"未知 metric {metric!r}，只有 ttft / prefill")
+    idx = 3 if metric == "ttft" else 4
     by = {w.index: w for w in wins}
     missing = [i for i in windows if i not in by]
     if missing:
         return None, 0
     lo, hi = by[windows[0]].start_ns, by[windows[-1]].end_ns
-    vals = [t for planned, cls, st, t in series
-            if lo <= planned < hi and cls == "short" and st == "success" and t is not None]
+    vals = [row[idx] for row in series
+            if lo <= row[0] < hi and row[1] == "short" and row[2] == "success"
+            and row[idx] is not None]
     if not vals:
         return None, 0
     return timing.pct(vals, 0.95), len(vals)
@@ -180,6 +190,11 @@ def observe(store: Any, action_id: str, run_id: str, *, actor: str = "agent:s6",
     账本里已有的 observed 行是按 v1 判的，改默认会让"重放一条旧动作"得到不同结论。
     传 2 走 `_observe_v2()`，判据来自 `conf/s6_v2.yaml`，并把 `spec_version` 写进账本。
     """
+    if int(spec_version) >= 3:
+        from p1.agent import propose  # noqa: PLC0415
+
+        return _observe_v3(store, action_id, run_id, actor=actor,
+                           spec=propose.load_spec(version=3))
     if int(spec_version) >= 2:
         from p1.agent import propose  # noqa: PLC0415
 
@@ -315,6 +330,87 @@ def _observe_v2(store: Any, action_id: str, run_id: str, *,
         "p95_baseline_ms": None if p95["baseline"][0] is None else round(p95["baseline"][0], 1),
         "p95_fault_ms": None if p95["fault"][0] is None else round(p95["fault"][0], 1),
         "p95_after_ms": None if p95["after"][0] is None else round(p95["after"][0], 1),
+        "effect_met": (res.get("effect") or {}).get("verdict") == judge.PASS,
+        "verdict": res["verdict"],
+        "fail_mode": res.get("fail_mode"),
+        "reason": res.get("reason"),
+    }
+    _write_observed(store, action_id, result, actor)
+    return result
+
+
+def _observe_v3(store: Any, action_id: str, run_id: str, *,
+                actor: str, spec: dict[str, Any]) -> dict:
+    """S10 观察窗闭合：分动作判效果（conf/s10.yaml）。
+
+    与 v2 的差别只在效果判据：
+      · `restore_config` / `resize_capacity` → TTFT 回基线 ±15%（同 v2）；
+      · `isolate_long` → short prefill p95 ≤ 300 ms（绝对上限），TTFT 另列。
+    故障成立与撤销仍按 TTFT，事件仍数越线窗——这两条没有改。
+    """
+    from p1.agent import judge  # noqa: PLC0415
+
+    seg = spec["timeline"]["segments"]
+    prop = _proposal_of(store, action_id)
+    params = prop.get("params") or {}
+    is_undo = bool(params.get("undo_of"))
+    watch_key = watch_segment(params)
+    st = store.current_action_state(action_id)
+    if st is None or str(st["status"]) != "executed":
+        raise RuntimeError(f"{action_id}: 只有 executed 的动作能闭合观察窗"
+                           f"（当前 {(str(st['status']) if st else '???')}）")
+    action_type = str(st["action_type"])
+
+    series, wins = series_from_db(store, run_id)
+    evalw = {k: judge.eval_windows(spec, k) for k in seg}
+    p95 = {m: {k: p95_of(series, wins, evalw[k], metric=m) for k in seg}
+           for m in ("ttft", "prefill")}
+    inc = judge.incident_counts(store, run_id, spec, wins)
+
+    min_n = int(spec["prerequisites"]["min_samples"])
+    used = ["baseline", "fault", "after"] + (["undo"] if is_undo else [])
+    # 样本门槛按 TTFT 计（success+short 的条数）；prefill 只在该类 success 上有值，
+    # 同一批 success 请求，条数不会更多。
+    undersized = [k for k in used if p95["ttft"][k][1] < min_n]
+    if undersized:
+        res = {"spec_version": 3, "verdict": judge.NOT_MEASURED,
+               "fail_mode": "undersized",
+               "reason": f"段内样本不足 {min_n}：{undersized}"
+                         f"（n={ {k: p95['ttft'][k][1] for k in undersized} }）"}
+    else:
+        res = judge.judge_run_v3(
+            spec, action_type=action_type,
+            base_ttft=p95["ttft"]["baseline"][0],
+            fault_ttft=p95["ttft"]["fault"][0],
+            after_ttft=p95["ttft"]["after"][0],
+            base_prefill=p95["prefill"]["baseline"][0],
+            fault_prefill=p95["prefill"]["fault"][0],
+            after_prefill=p95["prefill"]["after"][0],
+            breach_after=inc["after"]["windows"],
+            undo_ttft=p95["ttft"]["undo"][0] if is_undo else None,
+            breach_undo=inc["undo"]["windows"] if is_undo else None)
+
+    result = {
+        "run_id": run_id,
+        "spec_version": 3,
+        "action_type": action_type,
+        "watch_segment": watch_key,
+        "is_undo": is_undo,
+        "p95_ms": {k: (None if v[0] is None else round(float(v[0]), 1))
+                   for k, v in p95["ttft"].items()},
+        "prefill_p95_ms": {k: (None if v[0] is None else round(float(v[0]), 1))
+                           for k, v in p95["prefill"].items()},
+        "n": {m: {k: v[1] for k, v in p95[m].items()} for m in p95},
+        "incidents": inc,
+        "segments": {k: list(v) for k, v in seg.items()},
+        "eval_windows": evalw,
+        "judgement": res,
+        "p95_baseline_ms": None if p95["ttft"]["baseline"][0] is None
+        else round(p95["ttft"]["baseline"][0], 1),
+        "p95_fault_ms": None if p95["ttft"]["fault"][0] is None
+        else round(p95["ttft"]["fault"][0], 1),
+        "p95_after_ms": None if p95["ttft"]["after"][0] is None
+        else round(p95["ttft"]["after"][0], 1),
         "effect_met": (res.get("effect") or {}).get("verdict") == judge.PASS,
         "verdict": res["verdict"],
         "fail_mode": res.get("fail_mode"),
