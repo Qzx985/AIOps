@@ -285,6 +285,8 @@ def main() -> int:
     ap.add_argument("--seeds", nargs="+", type=int, default=[101, 102])
     ap.add_argument("--base-rate", type=float, help="arrival 类的基座到达率（默认 1.7）")
     ap.add_argument("--surge", type=float, help="arrival 类的阶跃到达率（默认 3.5）")
+    ap.add_argument("--base-slots", type=int,
+                    help="arrival 类的基座并发槽（默认 10；第二 pilot 用 8）")
     ap.add_argument("--tag", help="run_id 里加一段标签（pilot 用，如 p17）")
     ap.add_argument("--prefix", choices=("a", "h"), default="a",
                     help="run_id 前缀：a=处置组（S6），h=holdout（S7）")
@@ -308,8 +310,14 @@ def main() -> int:
     if args.klass == "arrival":
         base_rate = args.base_rate if args.base_rate is not None else ARRIVAL_DEFAULT_BASE
         surge = args.surge if args.surge is not None else ARRIVAL_DEFAULT_SURGE
+        slots = args.base_slots if args.base_slots is not None else cls["base_slots"]
+        cls["base_slots"] = slots
         cls["phases"] = [(0.0, base_rate), (ONSET_S, surge)]
-        cls["fault_desc"] = f"第 21 s 起到达率从 {base_rate:g} 阶跃到 {surge:g} rps"
+        # 基座槽位在 0.5 s 热改到 slots；fault 只动到达率，动作 8/10→15。
+        cls["changes"] = [(0.5, "max_num_seqs", slots)]
+        cls["fault_desc"] = (f"基座 {slots} 槽；第 21 s 起到达率从 {base_rate:g} "
+                             f"阶跃到 {surge:g} rps")
+        cls["undo_desc"] = f"第 81 s 起撤销那次上调（调回 {slots}）"
         cls["base_rate"] = base_rate
     tag = f"-{args.tag}" if args.tag else ""
     for seed in args.seeds:
