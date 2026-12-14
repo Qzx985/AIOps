@@ -360,6 +360,14 @@ def _observe_v3(store: Any, action_id: str, run_id: str, *,
         raise RuntimeError(f"{action_id}: 只有 executed 的动作能闭合观察窗"
                            f"（当前 {(str(st['status']) if st else '???')}）")
     action_type = str(st["action_type"])
+    # 撤销行的 action_type 是 restore_config（取逆生成的），但它判的是**被撤销动作**
+    # 的效果：isolate 的撤销仍应按 prefill 机制判，而不是按 TTFT 相对基线判。
+    # 否则 a-len 的 undo 行会拿 359.5 vs 252.3 去套 15%，把"撤销成立"判成 fail。
+    judged_type = action_type
+    if is_undo and params.get("undo_of"):
+        orig = store.current_action_state(str(params["undo_of"]))
+        if orig is not None:
+            judged_type = str(orig["action_type"])
 
     series, wins = series_from_db(store, run_id)
     evalw = {k: judge.eval_windows(spec, k) for k in seg}
@@ -379,7 +387,7 @@ def _observe_v3(store: Any, action_id: str, run_id: str, *,
                          f"（n={ {k: p95['ttft'][k][1] for k in undersized} }）"}
     else:
         res = judge.judge_run_v3(
-            spec, action_type=action_type,
+            spec, action_type=judged_type,
             base_ttft=p95["ttft"]["baseline"][0],
             fault_ttft=p95["ttft"]["fault"][0],
             after_ttft=p95["ttft"]["after"][0],
@@ -394,6 +402,7 @@ def _observe_v3(store: Any, action_id: str, run_id: str, *,
         "run_id": run_id,
         "spec_version": 3,
         "action_type": action_type,
+        "judged_action_type": judged_type,
         "watch_segment": watch_key,
         "is_undo": is_undo,
         "p95_ms": {k: (None if v[0] is None else round(float(v[0]), 1))
