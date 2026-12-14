@@ -1,0 +1,6 @@
+run_id,band,n,p95_ms,conc_n,conc_p95_ms,delta_pct
+s5-pilot-c-burst42-s969,42,170,251.5,119,231.5,8.3
+s5-pilot-c-burst43-s969,43,172,244.1,119,231.5,5.3
+s5-pilot-c-burst44-s969,44,177,250.4,119,231.5,7.8
+s5-pilot-c-burst45-s969,45,180,257.0,119,231.5,10.5
+c-conc-s969,conc,119,231.5,119,231.5,0.0
