@@ -141,7 +141,7 @@ def effect(spec: dict[str, Any], base_p95: float | None, after_p95: float | None
     out.update(breach_windows_after=int(breach_after), event_ok=event_ok,
                verdict=PASS if (p95_ok and event_ok) else FAIL)
     if not p95_ok:
-        out["reason"] = f"处置段偏离基线 {rel:.1f}% > {tol:.0f}%"
+        out["reason"] = f"处置段 {a:.1f} ms 高于基线 {b:.1f} × (1+{tol:.0f}%)"
     elif not event_ok:
         out["reason"] = f"处置段仍有 {int(breach_after)} 个越线窗（应静默）"
     return out
@@ -221,11 +221,14 @@ def effect_v3(spec: dict[str, Any], action_type: str, *,
         b, a = _num(base_ttft), _num(after_ttft)
         if b is None or a is None or b <= 0:
             return {**out, "verdict": NOT_MEASURED, "reason": "基线或处置段 TTFT 无样本"}
-        rel = abs(a - b) / b * 100.0
-        p95_ok = rel <= tol
+        # v4：单侧——"回到基线或更好"都算效果。把"更好"也判 fail 会在
+        # 基线本身接近 SLO 时把有效处置否掉（a-conc-p13：after 236 vs base 370）。
+        rel = (a - b) / b * 100.0
+        p95_ok = a <= b * (1.0 + tol / 100.0)
         require_event = bool(acfg.get("require_event", True))
         out.update(p95_after_ms=round(a, 1), p95_base_ms=round(b, 1),
-                   offset_pct=round(rel, 1), p95_ok=p95_ok)
+                   offset_pct=round(rel, 1), p95_ok=p95_ok,
+                   direction="one_sided_not_worse")
         if require_event and breach_after is None:
             return {**out, "verdict": NOT_MEASURED, "event_ok": None,
                     "reason": "处置段的告警数据缺失（该 run 未跑 diagnose）"}
@@ -234,7 +237,7 @@ def effect_v3(spec: dict[str, Any], action_type: str, *,
                    event_ok=event_ok,
                    verdict=PASS if (p95_ok and event_ok is not False) else FAIL)
         if not p95_ok:
-            out["reason"] = f"处置段偏离基线 {rel:.1f}% > {tol:.0f}%"
+            out["reason"] = f"处置段 {a:.1f} ms 高于基线 {b:.1f} × (1+{tol:.0f}%)"
         elif event_ok is False:
             out["reason"] = f"处置段仍有 {int(breach_after)} 个越线窗（应静默）"
         return out

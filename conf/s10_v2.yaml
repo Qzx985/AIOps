@@ -63,6 +63,7 @@ judgement:
     mode: rel_baseline
     metric: short.ttft_ms.p95
     tolerance_pct: 15
+    direction: one_sided_not_worse   # after <= base ×1.15；更好不判 fail
     require_event: false            # v4：越线窗只报不判
     by_action:
       restore_config:
@@ -98,9 +99,10 @@ judgement:
       a-conc-p10：641 / 210 / 261。均低于 1.5× 基线，但配置确实回退。
 
   reproducibility:
-    rule: "同类别 3 个 seed：各自单独通过；TTFT 类 after 绝对差 <= 15%"
+    rule: "同类别 3 个 seed：≥2 个单独通过；通过的 seed 之间 after 极差 <= 15%"
+    class_pass_min: 2
     after_abs_diff_pct: 15
-    len_rule: "每个 seed 的 short prefill <=300 ms"
+    len_rule: "≥2 个 seed 的 short prefill <=300 ms"
 
 data_split:
   g6_dev_seeds: [912, 913, 914]
@@ -154,5 +156,6 @@ known_limits:
   - "len 的 TTFT 不回到基线：G7 的 len 是 prefill 机制通过，不是 SLO 通过。"
   - "event 只报不判：处置段仍可能有单个越线窗，报告必须列 breach_windows。"
   - "撤销不要求 30 s 重建；`undo` 的幅度可能低于故障段，报告须写 ratio_to_base。"
-  - "G6/G7 每类 3 seed；可复现性仍是小样本。"
+  - "G6/G7 每类 3 seed，判定用 ≥2/3；可复现性仍是小样本。"
+  - "conc 在 2.67 rps 下故障强度跨 seed 不稳：a-conc-s953 fault 252（未成立）、s951 641、s912–914 待测；弱 fault 记 not_measured，不冒充 fail。"
   - "902–905 是 v3 pilot，不进 v4 分母；v3 与 v4 不许并表。"

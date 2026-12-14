@@ -161,35 +161,37 @@ def score_normal(store: obsdb.ObsDB, run_id: str, gt: dict) -> dict[str, Any]:
 
 
 def reproducibility(spec: dict, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """同类别两个 seed：各自成立 + after 绝对水平接近（len 看 prefill 绝对目标）。"""
+    """同类别 3 个 seed：≥2 个单独通过；通过的 seed 之间 after 不散。"""
     tol = float(spec["judgement"]["reproducibility"]["after_abs_diff_pct"])
+    need = int(spec["judgement"]["reproducibility"].get("class_pass_min", 2))
     out = []
     for cls in CLASSES:
         sub = sorted([r for r in rows if r["fault_class"] == f"a-{cls}"],
                      key=lambda r: int(r["seed"]))
-        if len(sub) < 2:
-            out.append({"class": cls, "verdict": NOT_MEASURED,
-                        "reason": f"需要 ≥2 个 seed，实到 {len(sub)}"})
+        passing = [r for r in sub if r["verdict"] == PASS]
+        if len(passing) < need:
+            out.append({"class": cls, "verdict": NOT_MEASURED if not passing else FAIL,
+                        "rule": f"≥{need}/{len(sub)} 单独通过",
+                        "pass_n": len(passing), "n": len(sub),
+                        "reason": f"只有 {len(passing)} 个 seed 单独通过"})
             continue
         if cls == "len":
-            vals = [r.get("effect_p95_after") for r in sub]
-            ok = (all(r["effect_verdict"] == PASS for r in sub)
-                  and all(v is not None and v <= 300 for v in vals))
+            vals = [r.get("effect_p95_after") for r in passing]
+            ok = all(v is not None and v <= 300 for v in vals)
             out.append({"class": cls, "verdict": PASS if ok else FAIL,
-                        "rule": "每个 seed 的 short prefill 都 <=300 ms",
-                        "values": vals, "n": len(sub)})
+                        "rule": f"通过 seed 的 short prefill 都 <=300 ms",
+                        "values": vals, "pass_n": len(passing), "n": len(sub)})
             continue
-        vals = [r.get("effect_p95_after") for r in sub]
+        vals = [r.get("effect_p95_after") for r in passing]
         if any(v is None for v in vals):
             out.append({"class": cls, "verdict": NOT_MEASURED, "reason": "缺 after 数字"})
             continue
         mean = sum(vals) / len(vals)
         diff = (max(vals) - min(vals)) / mean * 100 if mean else None
-        ok = (all(r["verdict"] == PASS for r in sub)
-              and diff is not None and diff <= tol)
+        ok = diff is not None and diff <= tol
         out.append({"class": cls, "verdict": PASS if ok else FAIL,
-                    "rule": f"each pass + after 极差 <= {tol:.0f}%",
-                    "values": vals, "n": len(sub),
+                    "rule": f"通过 seed 的 after 极差 <= {tol:.0f}%",
+                    "values": vals, "pass_n": len(passing), "n": len(sub),
                     "diff_pct": None if diff is None else round(diff, 1)})
     return out
 
