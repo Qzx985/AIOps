@@ -34,6 +34,13 @@ TRUTH_DIR = REPO / "eval/ground_truth"
 # 正常 run：跨 run 基线（conf/slo_v3.yaml::fp_baseline.runs_from_s3）
 NORMAL_RUNS = ["m-short-fcfs-r2-s101", "m-short-fcfs-r3-s101", "m-short-budget-r3-s101"]
 
+# 正式故障 9 组。必须显式列，不能"有真值的都算"：S6/S7 之后真值目录里多了
+# a-*（处置）、c-*（混叠）、h-*（holdout），它们各自有预注册的分母，混进 MTTD
+# 汇总会把"每类 3 个 seed"变成别的分母（2026-12-14 验收时实测：不列清单会
+# 把 30 个 run 都算进来，并在 h-normal 的 fault_onset_s=None 上直接崩）。
+FORMAL_RUNS = tuple(f"f-{cls}-s{seed}" for cls in ("arrival", "len", "conc")
+                    for seed in (101, 102, 103))
+
 
 def load_truth(run_id: str) -> dict[str, Any] | None:
     p = TRUTH_DIR / f"{run_id}.json"
@@ -43,17 +50,21 @@ def load_truth(run_id: str) -> dict[str, Any] | None:
 
 
 def fault_runs(store: obsdb.ObsDB, *, include_pilots: bool = False) -> list[str]:
-    """有 ground truth 的 run = 故障 run。名字不参与判断（run_id 前缀是残余泄漏）。
+    """正式 9 组故障 run；`--include-pilots` 时再并入 s4-pilot-*。
 
-    默认只取正式 run：pilot 是 exploratory，混进 MTTD 汇总会把
-    "三类各 3 个 seed" 变成"各 4 个且其中一个强度不同"。要看 pilot 时显式打开。
+    不再用「真值目录里有什么」当分母。真值目录同时服务三套不同的评测：
+    `f-*` 是 S4/G4 的 9 组、`c-*` 是 S5 的混叠 6 组、`a-*`/`h-*` 是 S6/S7 的
+    处置组。它们各自的分母在 `conf/slo_v3.yaml::fp_baseline`、
+    `conf/s5.yaml::evaluation`、`conf/s6_v2.yaml` 预注册，不能共用一个扫描结果。
     """
     out = []
-    for p in sorted(TRUTH_DIR.glob("*.json")):
-        if p.stem.startswith("s4-pilot-") and not include_pilots:
-            continue
-        if store.run_status(p.stem) == "finished":
-            out.append(p.stem)
+    for rid in FORMAL_RUNS:
+        if store.run_status(rid) == "finished":
+            out.append(rid)
+    if include_pilots:
+        for p in sorted(TRUTH_DIR.glob("s4-pilot-*.json")):
+            if store.run_status(p.stem) == "finished":
+                out.append(p.stem)
     return out
 
 
@@ -71,7 +82,9 @@ def false_positive_table(store: obsdb.ObsDB, rules, det,
     # 故障 run 的故障前窗
     for rid in fault_runs(store, include_pilots=include_pilots):
         truth = load_truth(rid)
-        if truth is None:
+        if truth is None or truth.get("fault_onset_s") is None:
+            # 正常组（h-normal）也需要真值文件来声明"没注入"，但它没有 onset。
+            # MTTD/故障前窗对它是未定义量，跳过；它自己的判据在 eval/s7_score.py。
             continue
         onset_s = float(truth["fault_onset_s"])
         t0 = store.conn.execute(
@@ -119,7 +132,7 @@ def mttd_table(store: obsdb.ObsDB, rules, *, include_pilots: bool = False) -> li
     out = []
     for rid in fault_runs(store, include_pilots=include_pilots):
         truth = load_truth(rid)
-        if truth is None:
+        if truth is None or truth.get("fault_onset_s") is None:
             continue
         t0 = store.conn.execute(
             "SELECT load_t0_ns FROM runs WHERE run_id=?", (rid,)).fetchone()[0]

@@ -1,0 +1,2 @@
+request_id,run_id,service_instance,model,model_revision,config_version,max_num_seqs_effective,batch_id,prompt_class,arrived_ns,enqueued_ns,processing_start_ns,first_token_ns,finish_ns,queue_wait_ms,prefill_ms,ttft_ms,decode_rate_tok_s,e2e_ms,output_tokens
+a-conc-s103-00053,a-conc-s103,127.0.0.1:8000/pid=746,/home/administrator/models/Qwen3-8B,b968826d9c46dd6066d109eabc6255188de91218,cfg:4049c03a09cf,,b00051,short,374217254488,374217610773,374316948543,374396371695,376181266190,99.338,79.423,179.117,35.3,1964.012,64

@@ -1,0 +1,5 @@
+run_id,policy,schedule_reason,n_batches
+m-mixed-fcfs-r3-s101,fcfs,batch_target_full,1
+m-mixed-fcfs-r3-s101,fcfs,max_wait_expired,188
+m-mixed-budget-r3-s101,budget,max_wait_expired,203
+m-mixed-budget-r3-s101,budget,token_budget_full,1

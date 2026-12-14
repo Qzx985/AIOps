@@ -1,0 +1,6 @@
+study,seed,n_burst,n_conc,p95_burst,p95_conc,delta_pct,note
+formal_3seed,101,193,119,374.5,612.4,48.2,逐 seed 差值不作判定
+formal_3seed,102,171,101,280.4,221.2,23.6,逐 seed 差值不作判定
+formal_3seed,103,201,123,648.5,818.4,23.2,逐 seed 差值不作判定
+pilot_4.6_seed101,101,193,119,640.3,612.4,4.5,pilot 单 seed 对齐，不能外推到 3 seed
+formal_pooled,101/102/103,565,343,562.1,661.9,16.3,bootstrap 重复实验落在 ±10% 内的概率 24.9%（B=2000）

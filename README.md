@@ -18,7 +18,9 @@
 
 跑下来的结果：**执行链完整**（21,430 条请求 / 13,356 个批次 / 181 个事件 / 125 行账本），
 **两个终局门禁没过**——G6 判据有缺陷，G7 的 holdout 分数 2/4 FAIL。原因与最诚实的表述在
-[`报告.md`](报告.md)，没有藏。
+[`报告.md`](报告.md)，没有藏。逐条对照任务书的验收复核与缺口补充见
+[`docs/reports/S9-acceptance.md`](docs/reports/S9-acceptance.md)（含逐窗分类、请求—实例/版本关联、
+批次调度原因、跨规则事件合并、闭环低估量化与基线对比表）。
 
 ## 它长什么样
 
@@ -75,6 +77,7 @@ make accept RUN_ID=f-len-s104                                          # 验收�
 | `make diag [RUN_ID=x] [WRITE=1]` | 按 15 s 窗跑阈值规则，默认只看不写 | 否 |
 | `make eval [PREFIX=a-conc]` | 打分器；默认只看 `h-*`（holdout），**返回 1 = 分数 FAIL** | 否 |
 | `make report` | 重画 6 张图、重出逐事件表与调查记录、同步根目录 `报告.md` | 否 |
+| `make s9` | 验收补充：逐窗分类、请求上下文、批次原因、复合事件、显存图（只读） | 否 |
 | `make serve` | 只起服务（前台调试） | 是 |
 | `make run MANIFEST=…` | 起服务 → warmup → 发车 → 落库 → 停服务 | 是 |
 | `make clean` | 清缓存；**不动**观测库与 `results/` | 否 |

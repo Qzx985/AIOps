@@ -12,7 +12,7 @@ export PYTHONPATH := src
 
 .DEFAULT_GOAL := help
 
-.PHONY: help env serve run replay accept test clean inject diag eval report figs
+.PHONY: help env serve run replay accept test clean inject diag eval report figs s9
 
 FAULT ?=
 SEED ?=
@@ -29,6 +29,7 @@ help:
 	@echo "make diag [RUN_ID=x] [WRITE=1]  按 15 s 窗跑阈值规则（默认只看不写）"
 	@echo "make eval [PREFIX=a-conc]       holdout 打分（默认 h-*；返回 1 = 分数 FAIL）"
 	@echo "make report                     重画 6 张图 + 导出逐事件表/调查记录"
+	@echo "make s9                         验收补充：逐窗分类/请求上下文/批次原因/复合事件/显存图（只读）"
 	@echo "make clean                      清理可重建的缓存（不动观测库）"
 
 # ---------------------------------------------------------------- 闸门
@@ -112,3 +113,14 @@ report:
 
 figs:
 	$(PYTHON) scripts/s8_figs.py
+
+# ---------------------------------------------------------------- 验收补充（S9）
+# 全部只读 p1.db / results / artifacts，不写库、不改 conf；产出 docs/tables/s9_*.csv
+# 与 docs/figs/fig7_memory.png。逐项对应任务书要求，见 docs/reports/S9-acceptance.md。
+s9:
+	$(PYTHON) scripts/s9_acceptance.py
+	$(PYTHON) scripts/s9_composite_events.py
+	$(PYTHON) scripts/s9_composite_events.py --selftest
+	$(PYTHON) scripts/s9_alignment.py
+	$(PYTHON) scripts/s9_fig_memory.py
+	@echo "验收补充已生成：docs/tables/s9_*.csv、docs/figs/fig7_memory.png"
