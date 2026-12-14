@@ -35,8 +35,12 @@ INSTR = {
     "len": "isolate_long long_max_num_seqs=4",
 }
 
-RUNS = ([(f"a-{c}-s{s}", c, s) for c in ("conc", "arrival", "len") for s in (912, 913, 914)]
-        + [(f"h-{c}-s{s}", c, s) for c in ("conc", "arrival", "len") for s in (915, 916, 917)])
+MAIN_RUNS = ([(f"a-{c}-s{s}", c, s) for c in ("conc", "arrival", "len") for s in (912, 913, 914)]
+             + [(f"h-{c}-s{s}", c, s) for c in ("conc", "arrival", "len") for s in (915, 916, 917)])
+PILOT_RUNS = ([(f"a-conc-{tag}-s{s}", "conc", s) for tag in ("r267", "r300", "r320")
+               for s in (961, 962)]
+              + [(f"a-arrival-{tag}-s{s}", "arrival", s) for tag in ("r32", "r335")
+                 for s in (963, 964)])
 
 
 def call(args: list[str]) -> None:
@@ -49,7 +53,13 @@ def call(args: list[str]) -> None:
 
 
 def main() -> int:
-    for rid, cls, _seed in RUNS:
+    import argparse  # noqa: PLC0415
+
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--set", dest="which", choices=("main", "pilot"), default="main")
+    args = ap.parse_args()
+    runs = MAIN_RUNS if args.which == "main" else PILOT_RUNS
+    for rid, cls, _seed in runs:
         print(f"[{rid}]")
         apply_id, undo_id = f"{rid}|apply", f"{rid}|undo"
         instr = f"{EVIDENCE[cls]} {INSTR[cls]}"
@@ -60,7 +70,7 @@ def main() -> int:
               "--invert-to", undo_id, "--write", "--spec-version", SPEC])
         call(["scripts/s6_act.py", "approve", "--action-id", apply_id, "--actor", ACTOR])
         call(["scripts/s6_act.py", "approve", "--action-id", undo_id, "--actor", ACTOR])
-    print(f"done: {len(RUNS)} runs × 2 actions proposed + approved")
+    print(f"done: {len(runs)} runs × 2 actions proposed + approved")
     return 0
 
 
