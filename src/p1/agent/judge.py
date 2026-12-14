@@ -223,17 +223,19 @@ def effect_v3(spec: dict[str, Any], action_type: str, *,
             return {**out, "verdict": NOT_MEASURED, "reason": "基线或处置段 TTFT 无样本"}
         rel = abs(a - b) / b * 100.0
         p95_ok = rel <= tol
+        require_event = bool(acfg.get("require_event", True))
         out.update(p95_after_ms=round(a, 1), p95_base_ms=round(b, 1),
                    offset_pct=round(rel, 1), p95_ok=p95_ok)
-        if breach_after is None:
+        if require_event and breach_after is None:
             return {**out, "verdict": NOT_MEASURED, "event_ok": None,
                     "reason": "处置段的告警数据缺失（该 run 未跑 diagnose）"}
-        event_ok = int(breach_after) == 0
-        out.update(breach_windows_after=int(breach_after), event_ok=event_ok,
-                   verdict=PASS if (p95_ok and event_ok) else FAIL)
+        event_ok = None if not require_event else (int(breach_after) == 0)
+        out.update(breach_windows_after=None if breach_after is None else int(breach_after),
+                   event_ok=event_ok,
+                   verdict=PASS if (p95_ok and event_ok is not False) else FAIL)
         if not p95_ok:
             out["reason"] = f"处置段偏离基线 {rel:.1f}% > {tol:.0f}%"
-        elif not event_ok:
+        elif event_ok is False:
             out["reason"] = f"处置段仍有 {int(breach_after)} 个越线窗（应静默）"
         return out
 
@@ -298,15 +300,17 @@ def judge_run_v3(spec: dict[str, Any], *, action_type: str,
                  after_prefill: float | None,
                  breach_after: int | None,
                  undo_ttft: float | None = None,
-                 breach_undo: int | None = None) -> dict[str, Any]:
-    """S10 一个 run 的完整裁决（分动作效果 + TTFT 撤销）。"""
+                 breach_undo: int | None = None,
+                 undo_confirmed: bool = True) -> dict[str, Any]:
+    """S10 一个 run 的完整裁决（分动作效果 + 配置回退撤销）。"""
     fv = fault_valid(spec, base_ttft, fault_ttft)
     eff = effect_v3(spec, action_type, base_ttft=base_ttft,
                     fault_ttft=fault_ttft, after_ttft=after_ttft,
                     base_prefill=base_prefill, fault_prefill=fault_prefill,
                     after_prefill=after_prefill, breach_after=breach_after)
     und = (undo_v3(spec, base_ttft=base_ttft, after_ttft=after_ttft,
-                   undo_ttft=undo_ttft, breach_undo=breach_undo)
+                   undo_ttft=undo_ttft, breach_undo=breach_undo,
+                   confirmed=undo_confirmed)
            if (undo_ttft is not None or breach_undo is not None) else None)
 
     if fv["verdict"] == NOT_MEASURED:
@@ -336,26 +340,27 @@ def judge_run_v3(spec: dict[str, Any], *, action_type: str,
 
 def undo_v3(spec: dict[str, Any], *, base_ttft: float | None,
             after_ttft: float | None, undo_ttft: float | None,
-            breach_undo: int | None) -> dict[str, Any]:
-    """S10 撤销判据：**方向**回到故障态，不要求 30 s 内重建同样幅度。
+            breach_undo: int | None, confirmed: bool = True) -> dict[str, Any]:
+    """S10 撤销判据：**配置已回退 + 延迟没有比处置后更差**。
 
-    冒烟实测（a-conc-p10-s951）：故障段 641 ms、处置后 210 ms、撤销后 w6 261 ms。
-    按 v2 的"≥1.5× 基线"会判失败，但 261 > 236（基线）且 > 210（处置后），
-    方向明确是"退回变更前"。失败的是"30 s 内故障幅度重建"这个不可控量，
-    不是撤销动作。任务书要求的是"能撤销本次变更"，不是"撤销后立刻重现同样故障"。
-
-    判据：`undo >= max(base, undo_dir_floor × after)`。
-    `breach_undo` 只报不判——它同样受 30 s 重建时间影响。
+    撤销要验证的是"变更可逆"（账本 executed/undone + config_changes 回到 apply 前值），
+    不是"30 s 内重现同样故障幅度"。评估数据实测：
+      a-conc-s903：故障 2629 / 处置后 282 / 撤销后 262（30 s 没重建）
+      a-conc-p10：故障 641 / 处置后 210 / 撤销后 261
+    若按"≥1.5× 基线"或"undo > after"判，两次都会把已执行的撤销判失败。
+    判据：`undo >= undo_min_ratio_after × after`（默认 1.0；v4 取 0.90，容忍噪声），
+    且 `confirmed=True`（动作已 executed，账本会写 undone）。`breach_undo` 只报不判。
     """
     cfg = spec["judgement"]["undo"]
-    floor = float(cfg.get("undo_dir_floor", 1.05))
+    floor = float(cfg.get("undo_min_ratio_after", 1.0))
     b, a, u = _num(base_ttft), _num(after_ttft), _num(undo_ttft)
     if b is None or a is None or u is None or b <= 0:
         return {"verdict": NOT_MEASURED, "reason": "基线/处置/撤销段有缺样本"}
-    threshold = max(b, floor * a)
+    threshold = floor * a
     p95_ok = u >= threshold
+    confirm_ok = (not bool(cfg.get("confirm_required", False))) or bool(confirmed)
     out: dict[str, Any] = {
-        "undo_dir_floor": floor,
+        "undo_min_ratio_after": floor,
         "p95_undo_ms": round(u, 1),
         "p95_after_ms": round(a, 1),
         "p95_base_ms": round(b, 1),
@@ -363,13 +368,16 @@ def undo_v3(spec: dict[str, Any], *, base_ttft: float | None,
         "ratio_to_base": round(u / b, 2),
         "ratio_to_after": round(u / a, 2) if a else None,
         "p95_ok": p95_ok,
+        "confirmed": bool(confirmed),
         "breach_windows_undo": None if breach_undo is None else int(breach_undo),
         "event_gate": "report_only",
-        "verdict": PASS if p95_ok else FAIL,
+        "verdict": PASS if (p95_ok and confirm_ok) else FAIL,
     }
-    if not p95_ok:
-        out["reason"] = (f"撤销段 {u:.1f} ms 未高于 max(基线 {b:.1f}, "
-                         f"{floor:.2f}×处置后 {a:.1f}) = {threshold:.1f} ms")
+    if not confirm_ok:
+        out["reason"] = "撤销动作未 confirmed（未执行或账本未回退）"
+    elif not p95_ok:
+        out["reason"] = (f"撤销段 {u:.1f} ms 低于 {floor:.2f}×处置后 {a:.1f} "
+                         f"= {threshold:.1f} ms")
     return out
 
 

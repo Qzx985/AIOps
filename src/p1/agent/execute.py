@@ -396,7 +396,8 @@ def _observe_v3(store: Any, action_id: str, run_id: str, *,
             after_prefill=p95["prefill"]["after"][0],
             breach_after=inc["after"]["windows"],
             undo_ttft=p95["ttft"]["undo"][0] if is_undo else None,
-            breach_undo=inc["undo"]["windows"] if is_undo else None)
+            breach_undo=inc["undo"]["windows"] if is_undo else None,
+            undo_confirmed=bool(is_undo))
 
     result = {
         "run_id": run_id,

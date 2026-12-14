@@ -49,7 +49,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
-    spec = propose.load_spec(version=3)
+    spec = propose.load_spec(version=4)
     cfg = spec["alignment"]
     tol = float(cfg["tolerance_pct"])
     seeds = [int(s) for s in cfg["seeds"]]
@@ -81,7 +81,7 @@ def main() -> int:
                    "windows": wins}
         else:
             delta = abs(pb - pc) / ((pb + pc) / 2) * 100
-            out = {"spec_version": 3, "tolerance_pct": tol,
+            out = {"spec_version": 4, "tolerance_pct": tol,
                    "verdict": PASS if delta <= tol else FAIL,
                    "n_burst": len(burst), "n_conc": len(conc),
                    "p95_burst": round(pb, 1), "p95_conc": round(pc, 1),

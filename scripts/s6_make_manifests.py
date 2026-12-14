@@ -290,7 +290,7 @@ def main() -> int:
                     help="run_id 前缀：a=处置组（S6），h=holdout（S7）")
     ap.add_argument("--normal", action="store_true",
                     help="生成正常组（不注入、不处置、真值里无 remediation）")
-    ap.add_argument("--spec-version", type=int, default=2, choices=(1, 2, 3),
+    ap.add_argument("--spec-version", type=int, default=2, choices=(1, 2, 3, 4),
                     help="judgement_spec_version：2=S7（默认），3=S10")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()

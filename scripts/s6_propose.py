@@ -84,7 +84,7 @@ def main() -> int:
     ap.add_argument("--invert-of", help="给某个已存在的动作生成撤销方案（参数取逆）")
     ap.add_argument("--invert-to", help="撤销方案的 action_id（配 --invert-of）")
     ap.add_argument("--json", action="store_true")
-    ap.add_argument("--spec-version", type=int, default=1, choices=(1, 2, 3),
+    ap.add_argument("--spec-version", type=int, default=1, choices=(1, 2, 3, 4),
                     help="判据版本：1=conf/s6.yaml，2=conf/s6_v2.yaml，3=conf/s10.yaml。"
                          "它决定回滚方案与撤销预期里印的**验收口径**——"
                          "写死旧口径会让批准的人读到 A、门禁按 B 裁")

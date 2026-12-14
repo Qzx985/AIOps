@@ -171,10 +171,10 @@ class Manifest:
         _check_changes_vs_policy(str(raw["policy"]), changes, p)
         plan = _parse_action_plan(raw.get("action_plan"), p)
         spec_ver = int(raw.get("judgement_spec_version") or 1)
-        if spec_ver not in (1, 2, 3):
+        if spec_ver not in (1, 2, 3, 4):
             raise ValueError(
                 f"judgement_spec_version 只支持 1（conf/s6.yaml）、2（conf/s6_v2.yaml）"
-                f"或 3（conf/s10.yaml），拿到 {spec_ver}（{p}）")
+                f"、3（conf/s10.yaml）或 4（conf/s10_v2.yaml），拿到 {spec_ver}（{p}）")
         if spec_ver != 1 and not plan:
             # 允许，但要写清楚语义：`judgement_spec_version` 说的是"这个 run 按哪版判据判"，
             # 与有没有 action_plan 无关。有动作时它决定 observe 用哪版；没有动作时

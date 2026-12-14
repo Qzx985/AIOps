@@ -237,11 +237,29 @@ def main() -> int:
           v3["supersedes"] == "conf/s6_v2.yaml"
           and v3["judgement"]["effect"]["by_action"]["isolate_long"]["mode"] == "abs_max"
           and v3["judgement"]["effect"]["by_action"]["isolate_long"]["target_ms"] == 300)
+    v4 = propose.load_spec(version=4)
+    check("v4 声明 supersedes=v3 且 effect 事件门槛只报不判",
+          v4["supersedes"] == "conf/s10.yaml"
+          and v4["judgement"]["effect"]["require_event"] is False
+          and v4["judgement"]["undo"]["confirm_required"] is True)
     try:
-        propose.load_spec(version=4)
+        propose.load_spec(version=5)
         check("未知版本被拒", False, "竟然没抛")
     except ValueError as e:
         check("未知版本被拒", True, str(e)[:60])
+
+    # v4：段 p95 回基线即 pass，单个越线窗只报不判
+    v4_effect = judge.judge_run_v3(
+        v4, action_type="restore_config", base_ttft=289.0, fault_ttft=2629.2,
+        after_ttft=282.4, base_prefill=130.0, fault_prefill=600.0,
+        after_prefill=140.0, breach_after=1, undo_ttft=262.1, breach_undo=0)
+    check("v4 conc：p95 282.4 vs 基线 289.0 → effect pass（1 个越线窗不判）",
+          v4_effect["effect"]["verdict"] == judge.PASS
+          and v4_effect["effect"]["event_ok"] is None,
+          f"effect={v4_effect['effect']['verdict']}")
+    check("v4 撤销：262.1 ≥ 0.90×282.4 → pass（配置已 confirmed）",
+          v4_effect["undo"]["verdict"] == judge.PASS,
+          f"undo={v4_effect['undo']['verdict']}")
 
     # v3 的分动作判据：len 的 TTFT 仍越线，但 prefill 达标 → 机制效果 pass
     len_pass = judge.judge_run_v3(

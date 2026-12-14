@@ -21,7 +21,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 PY = sys.executable
 ACTOR = "human:Qzx985"
-SPEC = "3"
+SPEC = "4"
 
 EVIDENCE = {
     "conc": "f-conc-s101:service_queue_wait_p95_high:w002",
@@ -35,8 +35,8 @@ INSTR = {
     "len": "isolate_long long_max_num_seqs=4",
 }
 
-RUNS = ([(f"a-{c}-s{s}", c, s) for c in ("conc", "arrival", "len") for s in (902, 903)]
-        + [(f"h-{c}-s{s}", c, s) for c in ("conc", "arrival", "len") for s in (904, 905)])
+RUNS = ([(f"a-{c}-s{s}", c, s) for c in ("conc", "arrival", "len") for s in (912, 913, 914)]
+        + [(f"h-{c}-s{s}", c, s) for c in ("conc", "arrival", "len") for s in (915, 916, 917)])
 
 
 def call(args: list[str]) -> None:

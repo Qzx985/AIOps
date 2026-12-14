@@ -38,7 +38,7 @@ class ProposalRefused(RuntimeError):
     """
 
 
-S6_SPECS = {1: "conf/s6.yaml", 2: "conf/s6_v2.yaml", 3: "conf/s10.yaml"}
+S6_SPECS = {1: "conf/s6.yaml", 2: "conf/s6_v2.yaml", 3: "conf/s10.yaml", 4: "conf/s10_v2.yaml"}
 
 
 def load_spec(path: Any = None, version: int | None = None) -> dict[str, Any]:
@@ -47,7 +47,8 @@ def load_spec(path: Any = None, version: int | None = None) -> dict[str, Any]:
     `version` 是**判据版本**，不是"最新版"：
       - 1（默认）→ `conf/s6.yaml`      —— 历史数据只能按它判，行为一字不动；
       - 2        → `conf/s6_v2.yaml`   —— S7 holdout 的锚换成 baseline；
-      - 3        → `conf/s10.yaml`     —— S10：len 类按机制判（short prefill ≤ 300 ms）。
+      - 3        → `conf/s10.yaml`     —— S10 v3（pilot；902/903 不进终局）；
+      - 4        → `conf/s10_v2.yaml`  —— S10 v4：effect 只看段 p95；撤销看配置回退。
 
     默认仍是 1 是有意的：账本里已有的 `observed` 行是按 v1 判的，
     改默认值会让"重放一条旧动作"得到一个不同的结论，而账本只追加、不解释历史。
@@ -128,6 +129,17 @@ def undo_criterion(spec: dict[str, Any]) -> dict[str, str]:
     照抄 v1 的读法会直接 KeyError —— 好在是在提案阶段炸，不是跑到一半炸。
     """
     j = spec["judgement"]["undo"]
+    if int(spec.get("version") or 1) >= 4:
+        w = j.get("eval_windows") or spec["timeline"]["segments"]["undo"]
+        win = "w" + "+w".join(str(x) for x in w)
+        floor = float(j.get("undo_min_ratio_after", 0.90))
+        return {
+            "short": f"配置回退 + p95 ≥{floor:g}×处置后",
+            "sentence": (f"撤销后按 {win} 复核：配置已回退（账本 executed/undone）"
+                         f"且 p95 ≥{floor:g}×处置后（conf/s10_v2.yaml::judgement.undo）"),
+            "expect": (f"预期配置回到 apply 前值；{win} 的 short ttft 不低于处置后的 "
+                       f"{floor*100:.0f}%；越线窗只报不判"),
+        }
     if int(spec.get("version") or 1) >= 3:
         w = j.get("eval_windows") or spec["timeline"]["segments"]["undo"]
         win = "w" + "+w".join(str(x) for x in w)

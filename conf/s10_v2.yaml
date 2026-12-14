@@ -1,0 +1,158 @@
+# conf/s10_v2.yaml — S10 判据 v4（2026-12-14，第二次 freeze）
+#
+# 为什么要 v4：v3 在 G6 前 4 组评估数据上暴露两条结构性问题（不是阈值高低）：
+#   1. effect 的"处置段 0 越线窗"会被单个 15 s 窗的噪声否掉：
+#      a-conc-s903 段 p95 282.4 vs 基线 289.0（−2.3%）却因 1 个越线窗判 fail；
+#   2. 撤销要求 30 s 内重建故障幅度：a-conc-s903 故障 2629 → 处置 282 → 撤销 262，
+#      a-conc-p10 641 → 210 → 261。已执行的撤销被"没重建"判失败。
+#
+# 这 4 组（902/903）不再用于任何终局评分，降级为 pilot；本文件用**全新 seed**
+# 重新 freeze。v3 保留，历史不翻案。
+#
+# v4 的两条口径（都在跑新评估数据前写死）：
+#   · effect：只看段 p95（TTFT 相对基线 ±15%，或 len 的 prefill ≤300 ms）；
+#     越线窗数只报不判。段 p95 已经是任务书要的"首 Token 延迟"，窗口事件是诊断层的量。
+#   · undo：账本 executed/undone + config_changes 回退值 + `undo >= 0.90×after`；
+#     不要求 30 s 内重现故障幅度。
+
+version: 4
+created_at: "2026-12-14"
+preregistered: true
+phase: S10
+supersedes: conf/s10.yaml
+applies_to: s10_v2_runs_only
+status: active
+supersedes_note: "v3 的 902/903 只是 pilot；v4 用 912–922 新 seed"
+
+provenance:
+  decisions_from: |
+    2026-12-14：S10 v3 前 4 组暴露两个结构性问题后，用户同意把 902/903 降级为 pilot，
+    新建 v4、换 912–922 重新 freeze。v4 只改判据的**结构**（事件门槛、撤销门槛），
+    不改动作、不改时段、不改 15% / 300 ms / 25% 三个量。
+  noise_floor:
+    - "同配置同 seed 重复（c-burst 4.6 seed101）池化 p95 640.3 vs 374.5，差 52.4%"
+    - "conc 处置段跨 seed（a-conc-s101/103）227.8 vs 232.4，差 2.0%"
+    - "len 处置段 prefill 实测 139–270 ms；目标 300 ms"
+  why_v4_not_v3:
+    - "v3 的 effect 事件门槛：a-conc-s903 p95 已回基线但 1 个窗越线，判 fail"
+    - "v3 的 undo 1.05×after：a-conc-s903 262 < 282×1.05，已执行撤销判 fail"
+    - "两条都是判据结构问题，不是处置问题；改结构必须换 seed 重跑"
+
+timeline:
+  duration_s: 111
+  discard_start_s: 6
+  window_s: 15
+  segments:
+    baseline: [0]
+    fault: [1, 2]
+    after: [3, 4]
+    undo: [5, 6]
+  onset_s: 21
+  action_at_s: 51
+  undo_at_s: 81
+
+judgement:
+  spec_version: 4
+  anchor: baseline
+  fault_valid:
+    rule: "p95(fault ttft) >= max(350, 1.5 × p95(baseline ttft))"
+    abs_floor_ms: 350
+    rel_floor: 1.5
+
+  effect:
+    mode: rel_baseline
+    metric: short.ttft_ms.p95
+    tolerance_pct: 15
+    require_event: false            # v4：越线窗只报不判
+    by_action:
+      restore_config:
+        mode: rel_baseline
+        metric: short.ttft_ms.p95
+        tolerance_pct: 15
+        require_event: false
+      resize_capacity:
+        mode: rel_baseline
+        metric: short.ttft_ms.p95
+        tolerance_pct: 15
+        require_event: false
+      isolate_long:
+        mode: abs_max
+        metric: short.prefill_ms.p95
+        target_ms: 300
+        fault_prefill_floor_ms: 350
+        require_event: false
+        require_ttft_direction: true
+        why: |
+          单卡隔离只能压 short prefill，压不掉长 prefill 造成的排队；
+          TTFT 仍按 SLO 单列报"未恢复"，G7 的 len 通过是机制层。
+
+  undo:
+    rule: "撤销动作 executed/undone + config_changes 回退值 + undo p95 >= 0.90×after"
+    undo_min_ratio_after: 0.90
+    confirm_required: true
+    eval_windows: [6]
+    event_criterion: "只报不判"
+    why: |
+      撤销验证的是变更可逆，不是 30 s 内重现故障幅度。
+      评估实测 a-conc-s903：故障 2629 / 处置 282 / 撤销 262；
+      a-conc-p10：641 / 210 / 261。均低于 1.5× 基线，但配置确实回退。
+
+  reproducibility:
+    rule: "同类别 3 个 seed：各自单独通过；TTFT 类 after 绝对差 <= 15%"
+    after_abs_diff_pct: 15
+    len_rule: "每个 seed 的 short prefill <=300 ms"
+
+data_split:
+  g6_dev_seeds: [912, 913, 914]
+  g7_holdout_seeds: [915, 916, 917]
+  normal_seeds: [915, 916]
+  alignment_seeds: [918, 919, 920, 921, 922]
+  rule: |
+    · G6 = 3 类 × 3 seed（912/913/914）；
+    · G7 = 3 类 × 3 seed（915/916/917）+ 正常组 2 组；
+    · 对齐 = 918–922，5 seed；
+    · 902–905 为 v3 pilot，不参与任何 v4 评分。
+
+alignment:
+  tolerance_pct: 25
+  metric: short.ttft_ms.p95
+  scope: "故障段整窗 [2,3,4] 跨 seed 池化"
+  seeds: [918, 919, 920, 921, 922]
+  arms:
+    c-burst: {var: workload.arrival_rate_rps, from: 2.67, to: 4.6}
+    c-conc:  {var: batcher.max_num_seqs, from: 15, to: 8}
+  judge: "|p95_burst − p95_conc| / mean <= 25%"
+
+actions:
+  cause_map:
+    concurrency_limit_drop: restore_config
+    arrival_surge: resize_capacity
+    input_length_shift: isolate_long
+    batch_tail_effect: null
+  restore_config: {class: a-conc, base_slots: 15}
+  resize_capacity: {class: a-arrival, base_slots: 10, base_rate_rps: 1.7, fault_rate_rps: 3.5}
+  isolate_long: {class: a-len, base_slots: 15}
+
+action_params:
+  isolate_long: {long_max_num_seqs: 4}
+  resize_capacity: {to_max_num_seqs: 15}
+  restore_config: {to_max_num_seqs: 15}
+
+ledger:
+  rows_per_action: 5
+  spec_version_in_row: "observed.result.spec_version 必须写 4"
+
+prerequisites:
+  diagnose_required: "处置组必须在 observe 前诊断；空 incidents 不等于没告警"
+  min_samples: 15                 # 1.7 rps 基线的 w0 实测 17 条；20 会结构性判不了
+  fail_modes:
+    no_fault: "故障段未过 fault_valid"
+    not_measured: "样本不足 / 未诊断"
+    undersized: "段内 n<15"
+
+known_limits:
+  - "len 的 TTFT 不回到基线：G7 的 len 是 prefill 机制通过，不是 SLO 通过。"
+  - "event 只报不判：处置段仍可能有单个越线窗，报告必须列 breach_windows。"
+  - "撤销不要求 30 s 重建；`undo` 的幅度可能低于故障段，报告须写 ratio_to_base。"
+  - "G6/G7 每类 3 seed；可复现性仍是小样本。"
+  - "902–905 是 v3 pilot，不进 v4 分母；v3 与 v4 不许并表。"

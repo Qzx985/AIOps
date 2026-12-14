@@ -39,10 +39,10 @@ CLASSES = ("conc", "arrival", "len")
 
 def runs_for(set_name: str) -> list[str]:
     if set_name == "g6":
-        return [f"a-{c}-s{s}" for c in CLASSES for s in (902, 903)]
+        return [f"a-{c}-s{s}" for c in CLASSES for s in (912, 913, 914)]
     if set_name == "g7":
-        return ([f"h-{c}-s{s}" for c in CLASSES for s in (904, 905)]
-                + [f"h-normal-s{s}" for s in (904, 905)])
+        return ([f"h-{c}-s{s}" for c in CLASSES for s in (915, 916, 917)]
+                + [f"h-normal-s{s}" for s in (915, 916)])
     raise ValueError(f"未知 set {set_name!r}，只有 g6 / g7")
 
 
@@ -98,7 +98,7 @@ def score_remediation(store: obsdb.ObsDB, run_id: str, gt: dict,
     action_type = gt["remediation"]["action_type"]
 
     if short:
-        res = {"spec_version": 3, "verdict": NOT_MEASURED, "fail_mode": "undersized",
+        res = {"spec_version": 4, "verdict": NOT_MEASURED, "fail_mode": "undersized",
                "reason": f"段内样本不足 {min_n}：{short}"}
     else:
         res = judge.judge_run_v3(
@@ -144,15 +144,15 @@ def score_normal(store: obsdb.ObsDB, run_id: str, gt: dict) -> dict[str, Any]:
                  for name, m in rep.metrics.items() if m["verdict"] == "判不了"]
     heads = len([i for i in incidents if not i.merged_into])
     if not reports:
-        res = {"spec_version": 3, "verdict": NOT_MEASURED,
+        res = {"spec_version": 4, "verdict": NOT_MEASURED,
                "fail_mode": "not_measured", "reason": "没有可评的窗"}
     elif undecided:
-        res = {"spec_version": 3, "verdict": NOT_MEASURED, "fail_mode": "undersized",
+        res = {"spec_version": 4, "verdict": NOT_MEASURED, "fail_mode": "undersized",
                "reason": f"{len(undecided)} 项判不了，如 {undecided[:2]}"}
     elif heads == 0:
-        res = {"spec_version": 3, "verdict": PASS, "event_heads": 0}
+        res = {"spec_version": 4, "verdict": PASS, "event_heads": 0}
     else:
-        res = {"spec_version": 3, "verdict": FAIL, "event_heads": heads,
+        res = {"spec_version": 4, "verdict": FAIL, "event_heads": heads,
                "reason": f"正常组误报 {heads} 个事件"}
     return {"run_id": run_id, "kind": "normal", "fault_class": None,
             "seed": gt.get("seed"), "verdict": res["verdict"],
@@ -167,28 +167,30 @@ def reproducibility(spec: dict, rows: list[dict[str, Any]]) -> list[dict[str, An
     for cls in CLASSES:
         sub = sorted([r for r in rows if r["fault_class"] == f"a-{cls}"],
                      key=lambda r: int(r["seed"]))
-        if len(sub) != 2:
+        if len(sub) < 2:
             out.append({"class": cls, "verdict": NOT_MEASURED,
-                        "reason": f"需要 2 个 seed，实到 {len(sub)}"})
+                        "reason": f"需要 ≥2 个 seed，实到 {len(sub)}"})
             continue
-        a, b = sub
         if cls == "len":
-            ok = (a["effect_verdict"] == PASS and b["effect_verdict"] == PASS)
+            vals = [r.get("effect_p95_after") for r in sub]
+            ok = (all(r["effect_verdict"] == PASS for r in sub)
+                  and all(v is not None and v <= 300 for v in vals))
             out.append({"class": cls, "verdict": PASS if ok else FAIL,
-                        "rule": "两个 seed 的 short prefill 都 <=300 ms",
-                        "a": a["effect_p95_after"], "b": b["effect_p95_after"]})
+                        "rule": "每个 seed 的 short prefill 都 <=300 ms",
+                        "values": vals, "n": len(sub)})
             continue
-        va, vb = a["verdict"], b["verdict"]
-        aa, ab = a.get("effect_p95_after"), b.get("effect_p95_after")
-        if aa is None or ab is None:
+        vals = [r.get("effect_p95_after") for r in sub]
+        if any(v is None for v in vals):
             out.append({"class": cls, "verdict": NOT_MEASURED, "reason": "缺 after 数字"})
             continue
-        mean = (aa + ab) / 2
-        diff = abs(aa - ab) / mean * 100 if mean else None
-        ok = va == PASS and vb == PASS and diff is not None and diff <= tol
+        mean = sum(vals) / len(vals)
+        diff = (max(vals) - min(vals)) / mean * 100 if mean else None
+        ok = (all(r["verdict"] == PASS for r in sub)
+              and diff is not None and diff <= tol)
         out.append({"class": cls, "verdict": PASS if ok else FAIL,
-                    "rule": f"each pass + after 绝对差 <= {tol:.0f}%",
-                    "a": aa, "b": ab, "diff_pct": None if diff is None else round(diff, 1)})
+                    "rule": f"each pass + after 极差 <= {tol:.0f}%",
+                    "values": vals, "n": len(sub),
+                    "diff_pct": None if diff is None else round(diff, 1)})
     return out
 
 
@@ -198,7 +200,7 @@ def main() -> int:
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
 
-    spec = propose.load_spec(version=3)
+    spec = propose.load_spec(version=4)
     store = obsdb.ObsDB(obsdb.DEFAULT_DB_PATH)
     try:
         rows = []
@@ -216,7 +218,7 @@ def main() -> int:
             overall = FAIL
         else:
             overall = PASS
-        out = {"set": args.set_name, "spec_version": 3, "verdict": overall,
+        out = {"set": args.set_name, "spec_version": 4, "verdict": overall,
                "rows": rows, "reproducibility": repro}
     finally:
         store.close()
@@ -236,7 +238,7 @@ def main() -> int:
               f"{str(r.get('undo_verdict') or '-'):<6s} {r['verdict']:<12s}")
     print("\n可复现性：")
     for r in repro:
-        print(f"  {r['class']:<10s} {r['verdict']:<12s} {r.get('a')} vs {r.get('b')}"
+        print(f"  {r['class']:<10s} {r['verdict']:<12s} {r.get('values')}"
               f" {('%+.1f%%' % r['diff_pct']) if r.get('diff_pct') is not None else ''}"
               f" {r.get('reason') or ''}")
     print(f"\n合计 {len(rows)} 个 run：pass "
