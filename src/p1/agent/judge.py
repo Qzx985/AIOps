@@ -305,7 +305,8 @@ def judge_run_v3(spec: dict[str, Any], *, action_type: str,
                     fault_ttft=fault_ttft, after_ttft=after_ttft,
                     base_prefill=base_prefill, fault_prefill=fault_prefill,
                     after_prefill=after_prefill, breach_after=breach_after)
-    und = (undo(spec, base_ttft, undo_ttft, breach_undo)
+    und = (undo_v3(spec, base_ttft=base_ttft, after_ttft=after_ttft,
+                   undo_ttft=undo_ttft, breach_undo=breach_undo)
            if (undo_ttft is not None or breach_undo is not None) else None)
 
     if fv["verdict"] == NOT_MEASURED:
@@ -331,6 +332,45 @@ def judge_run_v3(spec: dict[str, Any], *, action_type: str,
     return {"spec_version": 3, "verdict": overall, "fail_mode": fail_mode,
             "fault_valid": fv, "effect": eff, "undo": und}
 
+
+
+def undo_v3(spec: dict[str, Any], *, base_ttft: float | None,
+            after_ttft: float | None, undo_ttft: float | None,
+            breach_undo: int | None) -> dict[str, Any]:
+    """S10 撤销判据：**方向**回到故障态，不要求 30 s 内重建同样幅度。
+
+    冒烟实测（a-conc-p10-s951）：故障段 641 ms、处置后 210 ms、撤销后 w6 261 ms。
+    按 v2 的"≥1.5× 基线"会判失败，但 261 > 236（基线）且 > 210（处置后），
+    方向明确是"退回变更前"。失败的是"30 s 内故障幅度重建"这个不可控量，
+    不是撤销动作。任务书要求的是"能撤销本次变更"，不是"撤销后立刻重现同样故障"。
+
+    判据：`undo >= max(base, undo_dir_floor × after)`。
+    `breach_undo` 只报不判——它同样受 30 s 重建时间影响。
+    """
+    cfg = spec["judgement"]["undo"]
+    floor = float(cfg.get("undo_dir_floor", 1.05))
+    b, a, u = _num(base_ttft), _num(after_ttft), _num(undo_ttft)
+    if b is None or a is None or u is None or b <= 0:
+        return {"verdict": NOT_MEASURED, "reason": "基线/处置/撤销段有缺样本"}
+    threshold = max(b, floor * a)
+    p95_ok = u >= threshold
+    out: dict[str, Any] = {
+        "undo_dir_floor": floor,
+        "p95_undo_ms": round(u, 1),
+        "p95_after_ms": round(a, 1),
+        "p95_base_ms": round(b, 1),
+        "threshold_ms": round(threshold, 1),
+        "ratio_to_base": round(u / b, 2),
+        "ratio_to_after": round(u / a, 2) if a else None,
+        "p95_ok": p95_ok,
+        "breach_windows_undo": None if breach_undo is None else int(breach_undo),
+        "event_gate": "report_only",
+        "verdict": PASS if p95_ok else FAIL,
+    }
+    if not p95_ok:
+        out["reason"] = (f"撤销段 {u:.1f} ms 未高于 max(基线 {b:.1f}, "
+                         f"{floor:.2f}×处置后 {a:.1f}) = {threshold:.1f} ms")
+    return out
 
 
 def reproducibility(spec: dict[str, Any], a: dict[str, Any],

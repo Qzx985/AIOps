@@ -128,6 +128,17 @@ def undo_criterion(spec: dict[str, Any]) -> dict[str, str]:
     照抄 v1 的读法会直接 KeyError —— 好在是在提案阶段炸，不是跑到一半炸。
     """
     j = spec["judgement"]["undo"]
+    if int(spec.get("version") or 1) >= 3:
+        w = j.get("eval_windows") or spec["timeline"]["segments"]["undo"]
+        win = "w" + "+w".join(str(x) for x in w)
+        floor = float(j.get("undo_dir_floor", 1.05))
+        return {
+            "short": f"p95 ≥ max(基线, {floor:g}×处置后)",
+            "sentence": (f"撤销后按 {win} 复核 p95 ≥ max(基线, {floor:g}×处置后)"
+                         f"（conf/s10.yaml::judgement.undo）"),
+            "expect": (f"预期 {win} 的 short ttft p95 回到变更前方向："
+                       f"高于基线与处置后；撤销段越线窗只报不判"),
+        }
     if int(spec.get("version") or 1) >= 2:
         w = j.get("eval_windows") or spec["timeline"]["segments"]["undo"]
         win = "w" + "+w".join(str(x) for x in w)

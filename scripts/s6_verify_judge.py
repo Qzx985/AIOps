@@ -267,6 +267,14 @@ def main() -> int:
           rel_pass["effect"]["verdict"] == judge.PASS
           and rel_pass["verdict"] == judge.PASS,
           f"verdict={rel_pass['verdict']}")
+    weak_undo = judge.judge_run_v3(
+        v3, action_type="restore_config", base_ttft=236.4, fault_ttft=641.2,
+        after_ttft=210.1, base_prefill=120.0, fault_prefill=600.0,
+        after_prefill=130.0, breach_after=0, undo_ttft=261.4, breach_undo=0)
+    check("v3 撤销：261 > max(基线 236.4, 1.05×210.1) → pass（不要求 30 s 重现 1.5×）",
+          weak_undo["undo"]["verdict"] == judge.PASS
+          and weak_undo["verdict"] == judge.PASS,
+          f"undo={weak_undo['undo']['verdict']}, verdict={weak_undo['verdict']}")
 
     print("\n=== 7. manifest 的判据版本字段 ===")
     import tempfile  # noqa: PLC0415

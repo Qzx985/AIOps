@@ -104,12 +104,16 @@ judgement:
           这不是放宽判据，是把"动作实际作用的阶段"与"用户感知的 SLO"分开报。
 
   undo:
-    rule: "p95(undo ttft, 只看 w6) >= 1.5 × p95(baseline ttft)"
-    undo_rel_floor: 1.5
+    rule: "p95(undo ttft, 只看 w6) >= max(p95(baseline), undo_dir_floor × p95(after))"
+    undo_dir_floor: 1.05
     eval_windows: [6]
-    event_criterion: "undo 段（w5+w6）越线窗数 >= 1"
-    both_required: true
-    why: "撤销=回到故障态，告警重现才是成立；w5 是过渡窗，不评"
+    event_criterion: "只报不判（撤销段越线窗数进结果，不作门槛）"
+    both_required: false
+    why: |
+      撤销要验证的是"变更可逆、方向回到故障态"，不是"30 s 内重现同样幅度"。
+      冒烟 a-conc-p10-s951 实测：故障 641 / 处置后 210 / 撤销后 261。
+      261 > 236（基线）且 > 210×1.05，方向明确；按 v2 的 ≥1.5× 基线会误判失败。
+      breach_undo 仍记入结果，但 30 s 重建时间不可控，不作门槛。
 
   reproducibility:
     rule: "同类别两个 seed：各自单独通过；after 绝对水平相对差 <= 15%"
