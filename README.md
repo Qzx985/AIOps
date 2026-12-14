@@ -21,6 +21,8 @@
 [`报告.md`](报告.md)，没有藏。逐条对照任务书的验收复核与缺口补充见
 [`docs/reports/S9-acceptance.md`](docs/reports/S9-acceptance.md)（含逐窗分类、请求—实例/版本关联、
 批次调度原因、跨规则事件合并、闭环低估量化与基线对比表）。
+S10 的新 seed 重 freeze 尝试与三项仍未补齐的原因见
+[`docs/reports/S10-report.md`](docs/reports/S10-report.md)。
 
 ## 它长什么样
 
