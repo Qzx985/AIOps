@@ -1,0 +1,16 @@
+# AIOps 依赖清单（实测环境：Python 3.12.16 / CUDA runtime 13.0 / driver 621.24 / RTX 3090）
+# 由 vLLM 0.34.0 解析出的 torch 为 2.14.0+cu130；下表中 vllm 会带入匹配的 torch 与 CUDA kernels。
+# 精确复现：uv pip install --python ~/.venvs/p1/bin/python -r requirements.txt
+# 首次安装还要求系统有 C 编译器（Ubuntu: build-essential，torch.compile/inductor 需要）。
+vllm==0.34.0
+fastapi==0.136.3
+uvicorn==0.56.0
+httpx==0.29.0
+PyYAML==6.0.4
+numpy==2.3.5
+sse-starlette==3.7.1
+pillow==13.0.0
+# vLLM 的传递依赖（固定实测版本，便于离线复现）：
+transformers==5.22.2
+pydantic==2.14.4
+aiohttp==3.14.5

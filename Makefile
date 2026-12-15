@@ -45,8 +45,10 @@ guard-conf:
 env:
 	bash scripts/s0_bootstrap.sh
 
+CONFIG ?= conf/service/default.yaml
+
 serve:
-	$(PYTHON) -m p1.service.app --config conf/service/default.yaml
+	$(PYTHON) -m p1.service.app --config $(CONFIG)
 
 run: guard-conf
 	@test -n "$(MANIFEST)" || { echo "用法: make run MANIFEST=conf/runs/<run_id>.yaml"; exit 1; }
@@ -123,3 +125,11 @@ s9:
 	$(PYTHON) scripts/s9_alignment.py
 	$(PYTHON) scripts/s9_fig_memory.py
 	@echo "验收补充已生成：docs/tables/s9_*.csv、docs/figs/fig7_memory.png"
+
+# ---------------------------------------------------------------- S10 评分（v4，只读原始 requests）
+# 与 make eval（S7 旧 holdout 2/4 FAIL）分开：G6/G7 均为 NOT_MEASURED、对齐 FAIL 是实测结论。
+# 前导 - 让 make 不因"分数未过"中止，退出码由各打分器在输出里报告。
+s10:
+	-$(PYTHON) eval/s10_score.py --set g6
+	-$(PYTHON) eval/s10_score.py --set g7
+	-$(PYTHON) eval/s10_align.py

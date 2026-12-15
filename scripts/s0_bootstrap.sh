@@ -152,8 +152,14 @@ if "$VENV/bin/python" -c 'import vllm' >/dev/null 2>&1; then
   note "vllm 已安装，跳过"
 else
   note "开始安装于 $(date +%H:%M:%S)"
-  uv pip install --python "$VENV/bin/python" --index-url "$PIP_INDEX" vllm \
-    || die "vLLM 安装失败"
+  if [ -f "$ROOT/requirements.txt" ]; then
+    note "使用固定依赖清单 requirements.txt"
+    uv pip install --python "$VENV/bin/python" --index-url "$PIP_INDEX" \
+      -r "$ROOT/requirements.txt" || die "依赖安装失败（requirements.txt）"
+  else
+    uv pip install --python "$VENV/bin/python" --index-url "$PIP_INDEX" vllm \
+      || die "vLLM 安装失败"
+  fi
   note "安装结束于 $(date +%H:%M:%S)"
 fi
 
