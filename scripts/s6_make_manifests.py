@@ -113,9 +113,10 @@ def plan_block(run_id: str) -> str:
             f"  undo_of: '{apply_id}'\n")
 
 
-def notes(cls: dict, seed: int, base_rate: float = BASE_RATE) -> str:
+def notes(cls: dict, seed: int, base_rate: float = BASE_RATE,
+          batch_target: int = 8) -> str:
     return (f"S6 处置组，seed={seed}。\n\n"
-            f"  基座：short@{base_rate:g} rps / fcfs / batch_target=8 / max_wait=50 / "
+            f"  基座：short@{base_rate:g} rps / fcfs / batch_target={batch_target} / max_wait=50 / "
             f"并发上限 {cls['base_slots']}。\n"
             f"  {cls['fault_desc']}；{cls['action_desc']}；{cls['undo_desc']}。\n"
             f"  变更与动作的中性调度见 phases / config_changes / action_plan；\n"
@@ -127,7 +128,8 @@ def notes(cls: dict, seed: int, base_rate: float = BASE_RATE) -> str:
 
 
 def write(run_id: str, seed: int, name: str, cls: dict, dry: bool,
-          *, base_rate: float = BASE_RATE, spec_version: int = 2) -> None:
+          *, base_rate: float = BASE_RATE, spec_version: int = 2,
+          batch_target: int = 8) -> None:
     text = HEADER.format(run_id=run_id, seed=seed) + "\n" + (
         f"run_id: {run_id}\n"
         "policy: fcfs\n"
@@ -144,7 +146,7 @@ def write(run_id: str, seed: int, name: str, cls: dict, dry: bool,
         f"{phases_block(cls['phases'], mix_switch=(name == 'len'))}\n"
         "policy_config:\n"
         "  max_wait_ms: 50\n"
-        "  batch_target: 8\n"
+        f"  batch_target: {batch_target}\n"
         "service_config: conf/service/pinned-kv.yaml\n"
         "model_revision: b968826d9c46dd6066d109eabc6255188de91218\n"
         "engine: vllm 0.34.0\n"
@@ -154,7 +156,7 @@ def write(run_id: str, seed: int, name: str, cls: dict, dry: bool,
         # 默认 v2（conf/s6_v2.yaml）；S10 用 --spec-version 3（conf/s10.yaml）。
         # 历史 34 份缺省即 1，逐字不变。
         f"judgement_spec_version: {int(spec_version)}\n"
-        f"notes: '{notes(cls, seed, base_rate)}'\n")
+        f"notes: '{notes(cls, seed, base_rate, batch_target)}'\n")
     p = RUNS / f"{run_id}.yaml"
     if dry:
         print(f"--- {p.name} ---\n{text}")
@@ -287,6 +289,8 @@ def main() -> int:
     ap.add_argument("--surge", type=float, help="arrival 类的阶跃到达率（默认 3.5）")
     ap.add_argument("--base-slots", type=int,
                     help="arrival 类的基座并发槽（默认 10；第二 pilot 用 8）")
+    ap.add_argument("--batch-target", type=int, default=8,
+                    help="policy_config.batch_target（默认 8；6 槽 pilot 必须 ≤6）")
     ap.add_argument("--tag", help="run_id 里加一段标签（pilot 用，如 p17）")
     ap.add_argument("--prefix", choices=("a", "h"), default="a",
                     help="run_id 前缀：a=处置组（S6），h=holdout（S7）")
@@ -322,7 +326,8 @@ def main() -> int:
     tag = f"-{args.tag}" if args.tag else ""
     for seed in args.seeds:
         write(f"{args.prefix}-{args.klass}{tag}-s{seed}", seed, args.klass, cls,
-              args.dry_run, base_rate=base_rate, spec_version=args.spec_version)
+              args.dry_run, base_rate=base_rate, spec_version=args.spec_version,
+              batch_target=args.batch_target)
     return 0
 
 

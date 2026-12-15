@@ -45,6 +45,8 @@ PILOT2_RUNS = [(f"a-arrival-{tag}-s{s}", "arrival", s)
                for tag in ("r30b8", "r32b8") for s in (971, 972, 973)]
 PILOT3_RUNS = [(f"a-arrival-{tag}-s{s}", "arrival", s)
                for tag in ("r26b8", "r28b8") for s in (974, 975, 976)]
+PILOT4_RUNS = [(f"a-arrival-{tag}-s{s}", "arrival", s)
+               for tag in ("r28b6", "r30b6") for s in (977, 978, 979)]
 
 
 def call(args: list[str]) -> None:
@@ -60,14 +62,14 @@ def main() -> int:
     import argparse  # noqa: PLC0415
 
     ap = argparse.ArgumentParser()
-    ap.add_argument("--set", dest="which", choices=("main", "pilot", "pilot2", "pilot3"), default="main")
+    ap.add_argument("--set", dest="which", choices=("main", "pilot", "pilot2", "pilot3", "pilot4"), default="main")
     args = ap.parse_args()
-    runs = {"main": MAIN_RUNS, "pilot": PILOT_RUNS, "pilot2": PILOT2_RUNS, "pilot3": PILOT3_RUNS}[args.which]
+    runs = {"main": MAIN_RUNS, "pilot": PILOT_RUNS, "pilot2": PILOT2_RUNS, "pilot3": PILOT3_RUNS, "pilot4": PILOT4_RUNS}[args.which]
     for rid, cls, _seed in runs:
         print(f"[{rid}]")
         apply_id, undo_id = f"{rid}|apply", f"{rid}|undo"
         instr = f"{EVIDENCE[cls]} {INSTR[cls]}"
-        from_val = 8 if args.which in ("pilot2", "pilot3") else 10
+        from_val = 8 if args.which in ("pilot2", "pilot3") else (6 if args.which == "pilot4" else 10)
         extra = ["--from", str(from_val)] if cls == "arrival" else []
         call(["scripts/s6_propose.py", instr, "--action-id", apply_id,
               "--write", "--spec-version", SPEC, *extra])
