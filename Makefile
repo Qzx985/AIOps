@@ -105,11 +105,10 @@ diag:
 # 总报告在 docs/reports/ 里维护；根目录的 报告.md 是提交用的副本，
 # 图路径要从 ../figs/ 改成 docs/figs/（根目录下没有 ../figs）。两处不许各改各的。
 report:
-	$(PYTHON) scripts/s8_figs.py
-	$(PYTHON) scripts/s8_export.py
-	@cp docs/reports/S8-final-report.md 报告.md
+	# S11 终版：只同步报告，不再用当前库重画 S8 图/重导 S8 表（库已含 S10 pilot，会冲掉冻结口径）
+	@cp docs/reports/S11-final-report.md 报告.md
 	@sed -i 's|](\.\./figs/|](docs/figs/|g' 报告.md
-	@echo "已同步 报告.md（6 处图路径改为 docs/figs/）"
+	@echo "已同步 报告.md ← S11-final-report（6 处图路径改为 docs/figs/）"
 
 figs:
 	$(PYTHON) scripts/s8_figs.py

@@ -23,6 +23,8 @@
 批次调度原因、跨规则事件合并、闭环低估量化与基线对比表）。
 S10 的新 seed 重 freeze 尝试与三项仍未补齐的原因见
 [`docs/reports/S10-report.md`](docs/reports/S10-report.md)。
+最终验收版总报告见 [`报告.md`](报告.md)（源：`docs/reports/S11-final-report.md`）：
+含 S9 验收补充、S10 四轮强度 pilot、arrival 不可恢复的结论与最终目标状态。
 
 ## 它长什么样
 
@@ -50,7 +52,7 @@ S10 的新 seed 重 freeze 尝试与三项仍未补齐的原因见
 
 ```bash
 make env                                  # 装环境：建 venv、装依赖、拉模型、逐片校验
-make test                                 # 288 项自检，应全 PASS
+make test                                 # 296 项自检，应全 PASS
 make accept RUN_ID=a-conc-s103            # G1 验收，应 10/10
 ```
 
@@ -72,7 +74,7 @@ make accept RUN_ID=f-len-s104                                          # 验收�
 | 命令 | 干什么 | 占 GPU |
 |---|---|---|
 | `make env` | 装环境（幂等，逐步硬门禁） | 否 |
-| `make test` | 12 个自检脚本，288 项 | 否 |
+| `make test` | 12 个自检脚本，296 项 | 否 |
 | `make accept [RUN_ID=x]` | G1 十条验收（序列 hash、`client_lag`、五段齐全、窗口对账） | 否 |
 | `make replay MANIFEST=…` | 只重建请求序列并比对 hash | 否 |
 | `make inject FAULT=… SEED=… [WRITE=1]` | 生成故障注入计划，默认 dry-run | 否 |

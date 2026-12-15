@@ -50,6 +50,9 @@ from p1.metrics import timing  # noqa: E402
 from p1.observe import db as obsdb  # noqa: E402
 
 GT_DIR = REPO / "eval" / "ground_truth"
+# S7 的 4 组 holdout 固定名单。S10 也用了 h-*（904/905、915–917…），
+# 若继续"扫所有 h-*"，S7 的 2/4 会被 S10 的未跑 GT / 新 pilot 污染。
+S7_HOLDOUT = ("h-conc-s901", "h-arrival-s901", "h-len-s901", "h-normal-s901")
 PASS, FAIL, NOT_MEASURED, NA = "pass", "fail", "not_measured", "N/A"
 
 # 机制观察（只报不判）。写成常量是为了让"它们不进门禁"这句话有个可检索的落点。
@@ -503,7 +506,9 @@ def main() -> int:
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--run-id", action="append", default=[])
     ap.add_argument("--prefix", default="h-",
-                    help="自动发现 gt 时的 run_id 前缀（默认 h- = holdout）")
+                    help="--discover 时按此前缀扫 GT（默认 h-）；默认只判 S7 的 901 四组")
+    ap.add_argument("--discover", action="store_true",
+                    help="按 --prefix 扫全部 GT（S10 的 h-* 也会被扫到，仅调试用）")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
 
@@ -511,7 +516,8 @@ def main() -> int:
         return selftest()
 
     spec = propose.load_spec(version=2)
-    run_ids = args.run_id or discover_gt(GT_DIR, args.prefix)
+    run_ids = args.run_id or (discover_gt(GT_DIR, args.prefix)
+                               if args.discover else list(S7_HOLDOUT))
     with obsdb.ObsDB() as store:
         rows, skipped = [], []
         for rid in run_ids:
