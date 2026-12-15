@@ -1,0 +1,55 @@
+# a-arrival-r28b8-s975.yaml — S6 处置组（seed=975）
+#
+# 本文件由 scripts/s6_make_manifests.py 生成，参数来自 conf/s6.yaml::timeline/actions。
+# 只声明"第 21 s 换脸、第 51 s 执行某个已批准动作、第 81 s 撤销"，
+# 不写这次变更属于哪类故障 —— 那层信息在 eval/ground_truth/（AGENT.md B.12）。
+# 预注册：必须在跑之前 commit（make run 拒脏 conf）。
+# 一个 run_id 只跑一次，改任何参数 = 新 run_id（AGENT.md B.5）。
+
+run_id: a-arrival-r28b8-s975
+policy: fcfs
+seed: 975
+workload:
+  prompt_mix: short
+  arrival_rate_rps: 1.7
+  duration_s: 111
+  max_tokens: 64
+  max_in_flight: 512
+  long_ratio: 0
+  discard_start_s: 6
+  phases:
+  - start_s: 0
+    arrival_rate_rps: 1.7
+    prompt_mix: short
+  - start_s: 21
+    arrival_rate_rps: 2.8
+    prompt_mix: short
+policy_config:
+  max_wait_ms: 50
+  batch_target: 8
+service_config: conf/service/pinned-kv.yaml
+model_revision: b968826d9c46dd6066d109eabc6255188de91218
+engine: vllm 0.34.0
+config_changes:
+- at_s: 0.5
+  key: max_num_seqs
+  value: 8
+action_plan:
+- at_s: 51
+  action_id: 'a-arrival-r28b8-s975|apply'
+- at_s: 81
+  action_id: 'a-arrival-r28b8-s975|undo'
+  undo_of: 'a-arrival-r28b8-s975|apply'
+judgement_spec_version: 4
+notes: 'S6 处置组，seed=975。
+
+  基座：short@1.7 rps / fcfs / batch_target=8 / max_wait=50 / 并发上限 8。
+  基座 8 槽；第 21 s 起到达率从 1.7 阶跃到 2.8 rps；第 51 s 起把并发上限上调到 15；第 81 s 起撤销那次上调（调回 8）。
+  变更与动作的中性调度见 phases / config_changes / action_plan；
+  变更性质不在本文件里记录（AGENT.md B.12）。
+
+  时段：duration 111s，稳态窗扣掉 discard 6s 后 7 个整窗；
+  w0 基线 ｜ w1-w2 故障 ｜ w3-w4 处置 ｜ w5-w6 撤销（conf/s6.yaml::timeline）。
+
+  action_plan 里只写 action_id，改什么只能从账本读；
+  开跑前必须两个 action 都已在账本里 approved（ADR 0007 D-38）。'
