@@ -1,0 +1,7 @@
+run_id,action_type,base_ms,fault_ms,after_ms,undo_ms,after_offset_pct,fault_margin_x,fault_valid,base_ok,effect_ok,undo_ok,eligible,prefill_base_ms,prefill_fault_ms,prefill_after_ms,n_base,n_fault,n_after,n_undo,band,class
+a-arrival-r28b6-s977,resize_capacity,222.2,3041.9,233.7,3728.8,5.2,8.69,1,1,1,1,1,132.4,294.8,133.6,20,75,66,43,r28b6,arrival
+a-arrival-r28b6-s978,resize_capacity,573.6,3356.9,234.2,3506.1,-59.2,3.9,1,0,1,1,0,133.8,294.4,135.4,23,73,85,47,r28b6,arrival
+a-arrival-r28b6-s979,resize_capacity,207.7,4233.3,1568.8,3373.1,655.4,12.1,1,1,0,1,0,129.1,294.5,243.7,16,96,92,43,r28b6,arrival
+a-arrival-r30b6-s977,resize_capacity,226.9,3556.5,319.7,6496.5,40.9,10.16,1,1,0,1,0,132.2,290.6,135.1,20,81,78,56,r30b6,arrival
+a-arrival-r30b6-s978,resize_capacity,553.9,3031.1,266.4,4564.2,-51.9,3.65,1,0,1,1,0,132.1,292.6,134.9,23,81,87,47,r30b6,arrival
+a-arrival-r30b6-s979,resize_capacity,223.6,4935.9,1804.1,3636.6,706.8,14.1,1,1,0,1,0,131.9,295.0,292.9,16,106,92,42,r30b6,arrival
